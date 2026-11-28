@@ -204,7 +204,6 @@ gzip_tests()
 	local gzip gunzip
 
 	begin "Running gzip program tests with CC=\"$CC\" CFLAGS=\"$CFLAGS\""
-	build
 	for gzip in "${gzips[@]}"; do
 		for gunzip in "${gunzips[@]}"; do
 			log "GZIP=$gzip, GUNZIP=$gunzip"
@@ -231,7 +230,7 @@ TEST_FUNCS+=(regular_test)
 
 O3_test()
 {
-	CFLAGS="$CFLAGS -O3" do_run_tests
+	do_run_tests -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG"
 }
 TEST_FUNCS+=(O3_test)
 
