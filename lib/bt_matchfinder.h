@@ -194,7 +194,14 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
 	s32 cur_node_2;
 #endif
 	const u8 *matchptr;
+#if defined(__GNUC__) && !defined(__clang__)
+	/* gcc turns a store through a selected pointer into a branch */
+	mf_pos_t *pending[2];
+#define pending_gt_ptr pending[0]
+#define pending_lt_ptr pending[1]
+#else
 	mf_pos_t *pending_lt_ptr, *pending_gt_ptr;
+#endif
 	u32 best_lt_len, best_gt_len;
 	u32 len, prev_len, start;
 	const u8 *in_base_start, *in_next_start;
@@ -362,9 +369,14 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
 		 * and continue to its right child; otherwise link it into the
 		 * "greater than" side and continue to its left child.
 		 */
+#if defined(__GNUC__) && !defined(__clang__)
+		*pending[lt] = cur_node;
+		pending[lt] = &children[lt];
+#else
 		*(lt ? pending_lt_ptr : pending_gt_ptr) = cur_node;
 		pending_lt_ptr = lt ? &children[1] : pending_lt_ptr;
 		pending_gt_ptr = lt ? pending_gt_ptr : &children[0];
+#endif
 		best_lt_len = lt ? len : best_lt_len;
 		best_gt_len = lt ? best_gt_len : len;
 		cur_node = next_node;
@@ -381,6 +393,8 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
 		}
 	}
 }
+#undef pending_gt_ptr
+#undef pending_lt_ptr
 
 /*
  * Retrieve a list of matches with the current position.
