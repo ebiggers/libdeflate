@@ -76,7 +76,7 @@ libdeflate_set_memory_allocator(malloc_func_t malloc_func,
  * Normal library builds don't use these.  Not optimized yet; usually the
  * compiler expands these functions and doesn't actually call them anyway.
  */
-#ifdef FREESTANDING
+#if defined(FREESTANDING) && !defined(LIBDEFLATE_NO_MEM_FUNCS)
 #undef memset
 void * __attribute__((weak))
 memset(void *s, int c, size_t n)
@@ -132,7 +132,7 @@ memcmp(const void *s1, const void *s2, size_t n)
 	}
 	return 0;
 }
-#endif /* FREESTANDING */
+#endif /* FREESTANDING && !LIBDEFLATE_NO_MEM_FUNCS */
 
 #ifdef LIBDEFLATE_ENABLE_ASSERTIONS
 #include <stdio.h>
