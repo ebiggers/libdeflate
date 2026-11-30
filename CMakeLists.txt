@@ -205,11 +205,11 @@ if(LIBDEFLATE_COMPRESSION_SUPPORT)
          lib/deflate_compress.h
          lib/find_min_cost_path_template.h
          lib/hc_matchfinder.h
-         lib/ht_matchfinder.h
          lib/matchfinder_common.h
          lib/riscv/matchfinder_impl.h
          lib/x86/find_min_cost_path.h
          lib/x86/matchfinder_impl.h
+         lib/x86/write_tokens.h
     )
     # Apple clang outlines code even at -O2, which slows down the compressor.
     # The Xcode generator doesn't support per-config per-source options.

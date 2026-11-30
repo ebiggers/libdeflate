@@ -95,17 +95,58 @@
 /*
  * For deflate_compress_fastest(): This is the soft maximum block length.
  * deflate_compress_fastest() doesn't use the regular block splitting algorithm;
- * it only ends blocks when they reach FAST_SOFT_MAX_BLOCK_LENGTH bytes or
- * FAST_SEQ_STORE_LENGTH matches.  Therefore, this value should be lower than
- * the regular SOFT_MAX_BLOCK_LENGTH.
+ * it only ends blocks when they reach FAST_SOFT_MAX_BLOCK_LENGTH bytes.
+ * Therefore, this value should be lower than the regular SOFT_MAX_BLOCK_LENGTH.
  */
 #define FAST_SOFT_MAX_BLOCK_LENGTH	65535
 
+/* For deflate_compress_fastest(): log2 of the number of hash table buckets */
+#define FAST_HASH_ORDER		14
+
 /*
- * For deflate_compress_fastest(): this is the length of the sequence store.
- * This is like SEQ_STORE_LENGTH, but this should be a lower value.
+ * For deflate_compress_fastest(): after FAST_SKIP_AFTER bytes without a match,
+ * only 2 of every FAST_SKIP_LEN + 2 positions are tried until the next match.
+ * FAST_RUNS_END marks the end of the list of skipped runs of literals.
  */
-#define FAST_SEQ_STORE_LENGTH	8192
+#define FAST_SKIP_AFTER		2048
+#define FAST_SKIP_LEN		128
+#define FAST_RUNS_END		0xFFFFFFFF
+
+/*
+ * deflate_compress_fastest() records a block as 32-bit little-endian tokens.
+ * Each token holds two indices into the codeword table in c->o.tok, and the
+ * extra bits of a match's offset:
+ *   bits 0-9:   a literal, TOK_LEN_BASE + match length, TOK_EOB, or TOK_NONE
+ *   bits 10-22: the extra offset bits
+ *   bits 23-31: a literal, TOK_OFF_BASE + offset slot, or TOK_NONE
+ * So the same branch-free code outputs two literals, one literal, or a match.
+ * TOK_ONE() makes the token of a single item.
+ */
+#define TOK_EOB		DEFLATE_END_OF_BLOCK
+#define TOK_OFF_BASE	(TOK_EOB + 1)
+#define TOK_NONE	(TOK_OFF_BASE + DEFLATE_NUM_OFFSET_SYMS)
+#define TOK_LEN_BASE	(TOK_NONE + 1 - DEFLATE_MIN_MATCH_LEN)
+#define TOK_TABLE_SIZE	(TOK_LEN_BASE + DEFLATE_MAX_MATCH_LEN + 1)
+#define TOK_X_SHIFT	10
+#define TOK_B_SHIFT	23
+#define TOK_ONE(item)	((item) | ((u32)TOK_NONE << TOK_B_SHIFT))
+
+/*
+ * For deflate_write_tokens_avx2(): it looks up the entries of each group of 8
+ * tokens TOK_AHEAD groups before outputting it, and stores them in one of
+ * TOK_AREAS sets of 16 words, used in turn.  TOK_AREAS is a power of 2 greater
+ * than TOK_AHEAD.  The TOK_SCRATCH words before the table hold those sets and
+ * 24 more.  A block's tokens are followed by TOK_PAD more: the end-of-block
+ * token and 7 empty ones.
+ */
+#define TOK_AHEAD	2
+#define TOK_AREAS	4
+#define TOK_SCRATCH	(16 * TOK_AREAS + 24)
+#define TOK_PAD		8
+
+/* The most tokens a block can need: one per 2 bytes, plus slack */
+#define FAST_TOKENS_MAX	((FAST_SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH + \
+			  DEFLATE_MAX_MATCH_LEN) / 2 + 512)
 
 /*
  * These are the maximum codeword lengths, in bits, the compressor will use for
@@ -244,7 +285,6 @@
 /* Include the needed matchfinders. */
 #define MATCHFINDER_WINDOW_ORDER	DEFLATE_WINDOW_ORDER
 #include "hc_matchfinder.h"
-#include "ht_matchfinder.h"
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 #  include "bt_matchfinder.h"
 /*
@@ -279,8 +319,6 @@ check_buildtime_parameters(void)
 	STATIC_ASSERT(SOFT_MAX_BLOCK_LENGTH >= MIN_BLOCK_LENGTH);
 	STATIC_ASSERT(FAST_SOFT_MAX_BLOCK_LENGTH >= MIN_BLOCK_LENGTH);
 	STATIC_ASSERT(SEQ_STORE_LENGTH * DEFLATE_MIN_MATCH_LEN >=
-		      MIN_BLOCK_LENGTH);
-	STATIC_ASSERT(FAST_SEQ_STORE_LENGTH * HT_MATCHFINDER_MIN_MATCH_LEN >=
 		      MIN_BLOCK_LENGTH);
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 	STATIC_ASSERT(MIN_BLOCK_LENGTH * MAX_MATCHES_PER_POS <=
@@ -317,8 +355,6 @@ check_buildtime_parameters(void)
 	/* Verify that the sequence stores aren't uselessly large. */
 	STATIC_ASSERT(SEQ_STORE_LENGTH * DEFLATE_MIN_MATCH_LEN <=
 		      SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH);
-	STATIC_ASSERT(FAST_SEQ_STORE_LENGTH * HT_MATCHFINDER_MIN_MATCH_LEN <=
-		      FAST_SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH);
 
 	/* Verify that the maximum codeword lengths are valid. */
 	STATIC_ASSERT(
@@ -568,6 +604,15 @@ struct libdeflate_compressor {
 	/* The static Huffman codes defined by the DEFLATE format */
 	struct deflate_codes static_codes;
 
+	/* The current block's tokens, or tok_end == NULL if it has none */
+	u8 *tok_begin, *tok_end;
+	/*
+	 * For deflate_write_tokens_avx2(): whether the CPU supports it, and
+	 * whether to use it for the block being flushed.  The latter is a field
+	 * because deflate_flush_block() has no spare register.
+	 */
+	bool tok_avx2, tok_vector;
+
 	/* Temporary space for block flushing */
 	union {
 		/* Information about the precode */
@@ -585,11 +630,13 @@ struct libdeflate_compressor {
 		/*
 		 * The "full" length codewords.  Used only after the information
 		 * in 'precode' is no longer needed.
+		 * The array also holds the literal and offset codewords that
+		 * tokens use.  An entry is a codeword (bits 0-23) and its bit
+		 * count (bits 24-31).  An offset slot's bit count includes the
+		 * extra bits, whose shift is in bits 16-23.  The scratch words
+		 * of deflate_write_tokens_avx2() come first.
 		 */
-		struct {
-			u32 codewords[DEFLATE_MAX_MATCH_LEN + 1];
-			u8 lens[DEFLATE_MAX_MATCH_LEN + 1];
-		} length;
+		u32 tok[TOK_SCRATCH + TOK_TABLE_SIZE];
 	} o;
 
 	union {
@@ -608,12 +655,21 @@ struct libdeflate_compressor {
 
 		/* Data for fastest parsing */
 		struct {
-			/* Hash table matchfinder */
-			struct ht_matchfinder ht_mf;
+			/* Hash table: low 16 bits of positions' addresses */
+			u16 hash_tab[1 << FAST_HASH_ORDER];
 
 			/* Matches and literals chosen for the current block */
-			struct deflate_sequence sequences[
-						FAST_SEQ_STORE_LENGTH + 1];
+			u8 tokens[4 * (FAST_TOKENS_MAX + TOK_PAD)];
+
+			/*
+			 * The list of skipped runs of literals in 'tokens': the
+			 * first run's offset, or FAST_RUNS_END; and where to
+			 * store the next run's offset, or NULL if there is no
+			 * run yet.  These come after 'tokens', which must stay
+			 * 32-byte aligned.
+			 */
+			u32 runs_head;
+			u8 *runs_link;
 
 		} f; /* (f)astest */
 
@@ -1882,6 +1938,23 @@ deflate_precompute_huffman_header(struct libdeflate_compressor *c)
 	}
 }
 
+/* The codeword table that tokens index, and the fields of a token or entry */
+#define TOK_TABLE(c)		(&(c)->o.tok[TOK_SCRATCH])
+#define TOK_ENTRY(c, i)		((const u8 *)&TOK_TABLE(c)[i])
+#define LENGTH_ENTRY(c, l) ((const u8 *)(&TOK_TABLE(c)[TOK_LEN_BASE] + (l)))
+#define TOK_CODEWORD(e)		(get_unaligned_le32(e) & 0xFFFFFF)
+#define TOK_CODEWORD16(e)	get_unaligned_le16(e)
+#define TOK_XSHIFT(e)		((e)[2])
+#define TOK_NBITS(e)		((e)[3])
+#define TOK_EXTRA_BITS(t)	\
+	(((t) >> TOK_X_SHIFT) & ((1 << (TOK_B_SHIFT - TOK_X_SHIFT)) - 1))
+
+static forceinline void
+deflate_set_tok_entry(u32 *e, u32 codeword, unsigned nbits, unsigned xshift)
+{
+	put_unaligned_le32(codeword | (xshift << 16) | (nbits << 24), (u8 *)e);
+}
+
 /*
  * To make it faster to output matches, compute the "full" match length
  * codewords, i.e. the concatenation of the litlen codeword and the extra bits
@@ -1918,13 +1991,17 @@ deflate_compute_full_len_codewords(struct libdeflate_compressor *c,
 
 		for (extra_bits = 0; extra_bits < (1U << num_extra_bits);
 		     extra_bits++) {
-			c->o.length.codewords[base + extra_bits] =
-				codeword | (extra_bits << len);
-			c->o.length.lens[base + extra_bits] =
-				len + num_extra_bits;
+			deflate_set_tok_entry(&TOK_TABLE(c)[TOK_LEN_BASE] +
+					      (base + extra_bits),
+					      codeword | (extra_bits << len),
+					      len + num_extra_bits, 0);
 		}
 	}
 }
+
+#if defined(ARCH_X86_32) || defined(ARCH_X86_64)
+#  include "x86/write_tokens.h"
+#endif
 
 /* Write a match to the output buffer. */
 #define WRITE_MATCH(c_, codes_, length_, offset_, offset_slot_)		\
@@ -1938,8 +2015,8 @@ do {									\
 	/* Litlen symbol and extra length bits */			\
 	STATIC_ASSERT(CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +		\
 				 DEFLATE_MAX_EXTRA_LENGTH_BITS));	\
-	ADD_BITS(c__->o.length.codewords[length__],			\
-		 c__->o.length.lens[length__]);				\
+	ADD_BITS(TOK_CODEWORD(LENGTH_ENTRY(c__, length__)),		\
+		 TOK_NBITS(LENGTH_ENTRY(c__, length__)));		\
 									\
 	if (!CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +			\
 			DEFLATE_MAX_EXTRA_LENGTH_BITS +			\
@@ -1961,6 +2038,41 @@ do {									\
 									\
 	FLUSH_BITS();							\
 } while (0)
+
+#ifndef deflate_fill_run
+/*
+ * Write the tokens of a run of FAST_SKIP_LEN literals.  Passing the pointers
+ * as restrict parameters saves clang a check for overlap.
+ */
+static forceinline void
+deflate_fill_run(u8 * restrict tok, const u8 * restrict in)
+{
+	unsigned i;
+
+	/* Unrolling would only add code. */
+	NO_UNROLL_LOOP
+	for (i = 0; i < FAST_SKIP_LEN; i += 2)
+		put_unaligned_le32(in[i] | ((u32)in[i + 1] << TOK_B_SHIFT),
+				   tok + 2 * i);
+}
+#endif
+
+/*
+ * Write the tokens of the runs of literals that deflate_compress_fastest()
+ * skipped and only counted.  Only a Huffman-coded block needs them.
+ */
+static void
+deflate_fill_runs(struct libdeflate_compressor *c, const u8 *block_begin)
+{
+	u32 run = c->p.f.runs_head;
+
+	while (run != FAST_RUNS_END) {
+		u8 *tok = &c->p.f.tokens[run];
+
+		run = get_unaligned_le32(tok + 4);
+		deflate_fill_run(tok, block_begin + get_unaligned_le32(tok));
+	}
+}
 
 /*
  * Choose the best type of block to use (dynamic Huffman, static Huffman, or
@@ -2079,6 +2191,12 @@ deflate_flush_block(struct libdeflate_compressor *c,
 		os->overflow = true;
 		return;
 	}
+#ifdef deflate_write_tokens_avx2
+	/* deflate_write_tokens_avx2() needs 32 bytes of room after the block */
+	c->tok_vector = c->tok_avx2 &&
+			DIV_ROUND_UP(bitcount + best_cost, 8) + 32 <=
+			(size_t)(os->end - out_next);
+#endif
 	/*
 	 * Else, now we know that the block fits, so no further bounds checks on
 	 * the output buffer are required until the next block.
@@ -2196,6 +2314,106 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	/* Output the literals and matches for a dynamic or static block. */
 	ASSERT(bitcount <= 7);
 	deflate_compute_full_len_codewords(c, codes);
+	if (c->tok_end != NULL)
+		deflate_fill_runs(c, block_begin);
+	if (c->tok_end != NULL) {
+		/* Output the literals and matches from the tokens. */
+		const u8 *tok = c->tok_begin;
+		u8 * const tok_end = c->tok_end;
+		unsigned i;
+
+		STATIC_ASSERT(TOK_TABLE_SIZE <= 1 << TOK_X_SHIFT);
+		STATIC_ASSERT(DEFLATE_MAX_EXTRA_OFFSET_BITS <=
+			      TOK_B_SHIFT - TOK_X_SHIFT);
+		STATIC_ASSERT(TOK_EOB < 1 << (32 - TOK_B_SHIFT));
+		STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN +
+			      DEFLATE_MAX_EXTRA_LENGTH_BITS <= 24);
+		STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN <= 16 &&
+			      MAX_OFFSET_CODEWORD_LEN <= 16);
+
+		/*
+		 * Add to the table the used literals and the end-of-block
+		 * symbol, which begin the list of used symbols, and then the
+		 * offset slots that have codewords.  The list of used offset
+		 * symbols can't be used for those: it is empty when fewer than
+		 * two are used, yet two then have codewords.
+		 */
+		used_sym = c->codes.used_litlen_syms;
+		do {
+			sym = *used_sym++;
+			deflate_set_tok_entry(&TOK_TABLE(c)[sym],
+					      codes->codewords.litlen[sym],
+					      codes->lens.litlen[sym], 0);
+		} while (sym != DEFLATE_END_OF_BLOCK);
+		for (i = 0; i < ARRAY_LEN(deflate_extra_offset_bits); i++) {
+			if (codes->lens.offset[i] != 0)
+				deflate_set_tok_entry(
+					&TOK_TABLE(c)[TOK_OFF_BASE + i],
+					codes->codewords.offset[i],
+					codes->lens.offset[i] +
+						deflate_extra_offset_bits[i],
+					codes->lens.offset[i]);
+		}
+		deflate_set_tok_entry(&TOK_TABLE(c)[TOK_NONE], 0, 0, 0);
+#ifdef deflate_write_tokens_avx2
+		if (c->tok_vector) {
+			put_unaligned_le32(TOK_ONE(TOK_EOB), tok_end);
+			/* Otherwise, clang vectorizes it with masks. */
+			NO_VECTORIZE_LOOP
+			for (i = 1; i < 8; i++)
+				put_unaligned_le32(TOK_ONE(TOK_NONE),
+						   tok_end + 4 * i);
+			os->bitbuf = bitbuf;
+			os->bitcount = bitcount;
+			os->next = out_next;
+			deflate_write_tokens_avx2(TOK_TABLE(c), tok, tok_end,
+						  os);
+			return;
+		}
+#endif
+		for (; tok != tok_end; tok += 4) {
+			const u32 t = get_unaligned_le32(tok);
+			const u8 * const ea =
+				TOK_ENTRY(c, t & ((1 << TOK_X_SHIFT) - 1));
+			const u8 * const eb = TOK_ENTRY(c, t >> TOK_B_SHIFT);
+			const unsigned na = TOK_NBITS(ea);
+			bitbuf_t bits = TOK_CODEWORD(ea);
+#if SIZE_MAX > 0xFFFFFFFF
+			STATIC_ASSERT(CAN_BUFFER(
+				MAX_LITLEN_CODEWORD_LEN +
+				DEFLATE_MAX_EXTRA_LENGTH_BITS +
+				MAX_OFFSET_CODEWORD_LEN +
+				DEFLATE_MAX_EXTRA_OFFSET_BITS));
+			bits |= (bitbuf_t)TOK_CODEWORD16(eb) << na;
+			bits |= (bitbuf_t)TOK_EXTRA_BITS(t) <<
+				(na + TOK_XSHIFT(eb));
+			ADD_BITS(bits, na + TOK_NBITS(eb));
+#else
+			/*
+			 * A 32-bit bitbuffer takes a match in three parts.
+			 * Only an offset slot's entry has a nonzero xshift.
+			 */
+			const unsigned xshift = TOK_XSHIFT(eb);
+
+			STATIC_ASSERT(
+				CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +
+					   DEFLATE_MAX_EXTRA_LENGTH_BITS) &&
+				CAN_BUFFER(MAX_OFFSET_CODEWORD_LEN) &&
+				CAN_BUFFER(DEFLATE_MAX_EXTRA_OFFSET_BITS));
+			ADD_BITS(bits, na);
+			FLUSH_BITS();
+			if (xshift != 0) {
+				ADD_BITS(TOK_CODEWORD16(eb), xshift);
+				FLUSH_BITS();
+				ADD_BITS(TOK_EXTRA_BITS(t),
+					 TOK_NBITS(eb) - xshift);
+			} else {
+				ADD_BITS(TOK_CODEWORD16(eb), TOK_NBITS(eb));
+			}
+#endif
+			FLUSH_BITS();
+		}
+	} else
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 	if (sequences == NULL) {
 		/* Output the literals and matches from the minimum-cost path */
@@ -2580,6 +2798,39 @@ deflate_choose_match(struct libdeflate_compressor *c,
 }
 
 /*
+ * The part of a match's token that depends only on its offset slot: the token
+ * is length + (offset << TOK_X_SHIFT) + this value.
+ */
+#define T(slot_, base_)							\
+	(((u32)(TOK_OFF_BASE + (slot_)) << TOK_B_SHIFT) +		\
+	 TOK_LEN_BASE - ((u32)(base_) << TOK_X_SHIFT))
+static const u32 deflate_offset_slot_token[] = {
+	T(0, 1),      T(1, 2),      T(2, 3),      T(3, 4),
+	T(4, 5),      T(5, 7),      T(6, 9),      T(7, 13),
+	T(8, 17),     T(9, 25),     T(10, 33),    T(11, 49),
+	T(12, 65),    T(13, 97),    T(14, 129),   T(15, 193),
+	T(16, 257),   T(17, 385),   T(18, 513),   T(19, 769),
+	T(20, 1025),  T(21, 1537),  T(22, 2049),  T(23, 3073),
+	T(24, 4097),  T(25, 6145),  T(26, 8193),  T(27, 12289),
+	T(28, 16385), T(29, 24577),
+};
+#undef T
+
+/* Tally a match's offset symbol (not its length) and return its token. */
+static forceinline u32
+deflate_tally_match_token(struct libdeflate_compressor *c,
+			  u32 length, u32 offset)
+{
+	unsigned offset_slot = deflate_get_offset_slot(offset);
+
+	STATIC_ASSERT(ARRAY_LEN(deflate_offset_slot_token) ==
+		      ARRAY_LEN(deflate_offset_slot_base));
+	c->freqs.offset[offset_slot]++;
+	return length + (offset << TOK_X_SHIFT) +
+	       deflate_offset_slot_token[offset_slot];
+}
+
+/*
  * Decrease the maximum and nice match lengths if we're approaching the end of
  * the input buffer.
  */
@@ -2760,11 +3011,40 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
 	return out_next - out;
 }
 
+/* The fewest bytes that must remain for an iteration of the main loop */
+#define FAST_MIN_REMAINING	16
+
 /*
- * This is a faster variant of deflate_compress_greedy().  It uses the
- * ht_matchfinder rather than the hc_matchfinder.  It also skips the block
- * splitting algorithm and just uses fixed length blocks.  c->max_search_depth
- * has no effect with this algorithm, as it is hardcoded in ht_matchfinder.h.
+ * For the level 1 loop: GCC_OPAQUE() hides from gcc where a value came from,
+ * which prevents some needless copies and recomputations (see each use).
+ * fast_sym_t is as wide as an index, which saves widening, except with clang
+ * outside arm64, where u32 is faster.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#  define GCC_OPAQUE(x)	__asm__("" : "+r" (x))
+#else
+#  define GCC_OPAQUE(x)	((void)0)
+#endif
+#if defined(__clang__) && !defined(ARCH_ARM64)
+typedef u32 fast_sym_t;
+#else
+typedef size_t fast_sym_t;
+#endif
+
+/*
+ * This is a faster variant of deflate_compress_greedy().  It uses its own hash
+ * table rather than the hc_matchfinder, and fixed-length blocks rather than
+ * the block splitting algorithm.  c->max_search_depth and c->nice_match_length
+ * have no effect on it.
+ *
+ * Each hash bucket holds the low 16 bits of a position's address, which always
+ * gives a distance from 1 to 32768.  So the table never needs rebasing, and the
+ * byte comparison alone rejects a stale candidate.  The buckets start out
+ * pointing at the first byte, which is always a literal, so no candidate
+ * precedes the input.  Each iteration hashes and compares two positions, 8
+ * bytes at a time, so two literals cost one hard-to-predict branch.  A match of
+ * 8 or more bytes at either position is preferred, and at most a match's first
+ * 4 positions are inserted.
  */
 static void
 deflate_compress_fastest(struct libdeflate_compressor * restrict c,
@@ -2773,71 +3053,386 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 {
 	const u8 *in_next = in;
 	const u8 *in_end = in_next + in_nbytes;
-	const u8 *in_cur_base = in_next;
-	u32 max_len = DEFLATE_MAX_MATCH_LEN;
-	u32 nice_len = MIN(c->nice_match_length, max_len);
-	u32 next_hash = 0;
+	u16 * const tab = c->p.f.hash_tab;
+	/*
+	 * Where the current stretch without a match began; skipping starts
+	 * FAST_SKIP_AFTER bytes later.  It is an integer, because it can be
+	 * before the input.
+	 */
+	uintptr_t skip_from = (uintptr_t)in_next;
+#define FAST_SKIP_START	((const u8 *)(skip_from + FAST_SKIP_AFTER))
+	/*
+	 * Long matches that start no later than this have room for the 40-byte
+	 * comparison and the reads after it.  It is an integer, because it can
+	 * be before the input.
+	 */
+	const uintptr_t in_far = (uintptr_t)in_end - (40 + 7 + 8);
+	/* Used only when a block ends, so kept in memory, not in a register */
+	struct deflate_output_bitstream * volatile const os_mem = os;
 
-	ht_matchfinder_init(&c->p.f.ht_mf);
+	/*
+	 * Point every bucket at the first byte: set 8 bytes of the table and
+	 * then keep doubling the part that is set.  That is as fast as
+	 * memset(), and a loop over the buckets isn't.
+	 */
+	{
+		size_t n;
+
+		STATIC_ASSERT((sizeof(c->p.f.hash_tab) &
+			       (sizeof(c->p.f.hash_tab) - 1)) == 0);
+		for (n = 0; n < 4; n++)
+			tab[n] = (u16)(uintptr_t)in;
+		/* Unrolling would only add code. */
+		NO_UNROLL_LOOP
+		for (n = 4 * sizeof(tab[0]); n < sizeof(c->p.f.hash_tab);
+		     n *= 2)
+			memcpy((u8 *)tab + n, tab, n);
+	}
 
 	do {
 		/* Starting a new DEFLATE block */
 
 		const u8 * const in_block_begin = in_next;
-		const u8 * const in_max_block_end = choose_max_block_end(
+		/* Where the main loop stops: block end, or near input end */
+		const u8 *in_stop = choose_max_block_end(
 				in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
-		struct deflate_sequence *seq = c->p.f.sequences;
+		const u8 *in_limit;
+		u8 *tok = c->p.f.tokens;
+		size_t h0 = 0, h1 = 0;
+		u64 seq8;
 
-		deflate_begin_sequences(c, seq);
+		deflate_reset_symbol_frequencies(c);
+		c->p.f.runs_head = FAST_RUNS_END;
+		c->p.f.runs_link = NULL;
 
-		do {
-			u32 length;
-			u32 offset;
-			size_t remaining = in_end - in_next;
+#define FAST_HASH(seq_)		lz_hash((u32)(seq_), FAST_HASH_ORDER)
+#define FAST_LITERAL(lit_)						\
+do {									\
+	const u32 lit__ = (lit_);					\
+									\
+	c->freqs.litlen[lit__]++;					\
+	put_unaligned_le32(TOK_ONE(lit__), tok);			\
+	tok += 4;							\
+} while (0)
 
-			if (unlikely(remaining < DEFLATE_MAX_MATCH_LEN)) {
-				max_len = remaining;
-				if (max_len < HT_MATCHFINDER_REQUIRED_NBYTES) {
-					do {
-						deflate_choose_literal(c,
-							*in_next++, false, seq);
-					} while (--max_len);
-					break;
+		if (in_next == in)
+			FAST_LITERAL(*in_next++);
+		if (in_stop == in_end)
+			in_stop = in_end - in_next >= FAST_MIN_REMAINING ?
+				  in_end - (FAST_MIN_REMAINING - 1) : in_next;
+		/* Stopping where skipping starts, too, saves the loop a test */
+		in_limit = MIN(in_stop, FAST_SKIP_START);
+	next_run:
+		if (in_next < in_limit) {
+			seq8 = get_unaligned_le64(in_next);
+			h0 = FAST_HASH(seq8);
+			h1 = FAST_HASH(seq8 >> 8);
+		}
+
+		/*
+		 * h0 and h1 are the hashes of in_next and in_next + 1.  Testing
+		 * first for a long match at either position, then for a short
+		 * one, makes each outcome cost one hard-to-predict branch.  The
+		 * table is reached through 'c', because a pointer of its own
+		 * would cost gcc a register.
+		 */
+		while (in_next < in_limit) {
+			const size_t pos = (size_t)(uintptr_t)in_next;
+			const size_t pos1 = pos + 1;
+			/* The hashes of the next two positions */
+			size_t h2, h3;
+			/* The negated distances of the two candidates */
+			size_t neg0, neg1;
+			/* The candidates' bytes, and those at in_next + 1 */
+			u64 cand0, cand1, seq1;
+			/* Where the match starts */
+			const u8 *base;
+			fast_sym_t lit0, lit1, len;
+			unsigned n;
+
+#if defined(__clang__) && !defined(ARCH_ARM64)
+			/*
+			 * Hide 'c' from clang, which otherwise keeps separate
+			 * addresses for the table and the frequencies and
+			 * spills one of them.  arm64 has enough registers.
+			 */
+			__asm__("" : "+r" (c));
+#endif
+			/* Own loads: taking these from seq8 needs shifts */
+			h2 = FAST_HASH(get_unaligned_le32(in_next + 2));
+			h3 = FAST_HASH(get_unaligned_le32(in_next + 3));
+			seq8 = get_unaligned_le64(in_next);
+			/*
+			 * The distance is ((pos - 1 - tab[h]) & 32767) + 1, so
+			 * minus the distance is (tab[h] - pos) | ~32767.
+			 */
+			neg0 = (c->p.f.hash_tab[h0] - pos) |
+			       ~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1);
+			c->p.f.hash_tab[h0] = pos;
+			neg1 = c->p.f.hash_tab[h1];
+			/* Otherwise, gcc zero-extends the value twice */
+			GCC_OPAQUE(neg1);
+			neg1 = (neg1 - pos1) |
+			       ~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1);
+			c->p.f.hash_tab[h1] = pos1;
+			cand0 = get_unaligned_le64(in_next + (ptrdiff_t)neg0);
+			seq1 = get_unaligned_le64(in_next + 1);
+			cand1 = get_unaligned_le64(in_next + 1 +
+						   (ptrdiff_t)neg1);
+			lit0 = (u8)seq8;
+			if (unlikely(cand0 == seq8))
+				goto long0;
+			if (unlikely(cand1 == seq1))
+				goto long1;
+			if ((u32)cand0 == (u32)seq8)
+				goto short0;
+			/*
+			 * Count lit0 here, once for both paths that output it:
+			 * with an increment in each path, gcc loads, adds, and
+			 * stores separately.
+			 */
+			c->freqs.litlen[lit0]++;
+			if (unlikely((u32)cand1 == (u32)seq1))
+				goto short1;
+			/* Two literals */
+			lit1 = (u8)(seq8 >> 8);
+			c->freqs.litlen[lit1]++;
+			put_unaligned_le32(lit0 | (lit1 << TOK_B_SHIFT), tok);
+			/* Otherwise, gcc adds 4 to tok before the branches */
+			GCC_OPAQUE(tok);
+			tok += 4;
+			in_next += 2;
+			h0 = h2;
+			h1 = h3;
+			continue;
+
+		short1:
+			/* A counted literal, then a match of 4 to 7 bytes */
+			put_unaligned_le32(TOK_ONE(lit0), tok);
+			tok += 4;
+			base = in_next + 1;
+			neg0 = neg1;
+			n = bsf64(cand1 ^ seq1);
+			goto short_match;
+		short0:
+			/* A match of 4 to 7 bytes */
+			base = in_next;
+			n = bsf64(cand0 ^ seq8);
+		short_match:
+			/*
+			 * The next hashes come from bytes whose address doesn't
+			 * depend on the match length.
+			 */
+			len = n >> 3;
+			ASSERT(len >= 4);
+			seq8 = get_unaligned_le64(base + 4) >> (n & 24);
+			/* Lengths 3 to 10 have a symbol each */
+			STATIC_ASSERT(DEFLATE_MIN_MATCH_LEN == 3);
+			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM - 3 + len]++;
+			goto match;
+		long1:
+			/* A literal, then a match of 8 bytes or more */
+			FAST_LITERAL(lit0);
+			base = in_next + 1;
+			neg0 = neg1;
+			goto long_match;
+		long0:
+			/* Otherwise, gcc copies in_next every iteration */
+			GCC_OPAQUE(in_next);
+			base = in_next;
+		long_match:
+			/* Otherwise, gcc keeps literal-path addresses live */
+			GCC_OPAQUE(neg0);
+			{
+				/*
+				 * Compare bytes 8-39, where most long matches
+				 * end, 8 at a time without length checks if the
+				 * input is long enough; then 8 at a time while
+				 * 8 fit, then 1 at a time.  lz_extend() does
+				 * more work up front.
+				 */
+				const u8 * const m = base + (ptrdiff_t)neg0;
+				u64 x;
+				u32 max_len;
+				fast_sym_t max_match_len;
+				size_t neg;
+
+				len = 8;
+				if (likely((uintptr_t)base <= in_far)) {
+#define FAR_STEP							\
+	x = get_unaligned_le64(m + len) ^ get_unaligned_le64(base + len); \
+	if (likely(x != 0))						\
+		goto far_differs;					\
+	len += 8;
+					FAR_STEP
+					FAR_STEP
+					FAR_STEP
+					FAR_STEP
 				}
-				nice_len = MIN(nice_len, max_len);
-			}
-			length = ht_matchfinder_longest_match(&c->p.f.ht_mf,
-							      &in_cur_base,
-							      in_next,
-							      max_len,
-							      nice_len,
-							      &next_hash,
-							      &offset);
-			if (length) {
-				/* Match found */
-				deflate_choose_match(c, length, offset, false,
-						     &seq);
-				ht_matchfinder_skip_bytes(&c->p.f.ht_mf,
-							  &in_cur_base,
-							  in_next + 1,
-							  in_end,
-							  length - 1,
-							  &next_hash);
-				in_next += length;
-			} else {
-				/* No match found */
-				deflate_choose_literal(c, *in_next++, false,
-						       seq);
-			}
+				max_len = MIN(in_end - base,
+					      DEFLATE_MAX_MATCH_LEN);
+				NO_UNROLL_LOOP
+				while (len + 8 <= max_len) {
+					x = get_unaligned_le64(m + len) ^
+					    get_unaligned_le64(base + len);
+					if (x != 0) {
+						len += bsf64(x) >> 3;
+						goto far_clamp;
+					}
+					len += 8;
+				}
+				while (len < max_len && base[len] == m[len])
+					len++;
+			far_clamp:
+				/*
+				 * Read the next 8 bytes if they exist;
+				 * otherwise, the loop is about to stop.
+				 * This is a branch, because clamping the
+				 * address would delay the load.
+				 */
+				STATIC_ASSERT(FAST_MIN_REMAINING - 1 >= 8);
+				seq8 = 0;
+				if (base + len > in_end - 8)
+					goto long_tally;
+				/*
+				 * Otherwise, gcc duplicates the code below
+				 * for a match of that length.
+				 */
+				max_match_len = DEFLATE_MAX_MATCH_LEN;
+				GCC_OPAQUE(max_match_len);
+				seq8 = get_unaligned_le64(base + len);
+				if (likely(len != max_match_len))
+					goto long_tally;
+				/*
+				 * A match of the maximum length usually
+				 * continues, as in a run of one byte.  So point
+				 * the next position's bucket at its likely
+				 * match: one byte back if the bytes there
+				 * repeat, else at this match's distance.  A run
+				 * then costs about two bits per match.  The
+				 * match's two insertions are skipped, because
+				 * they could overwrite that bucket.
+				 */
+				neg = neg0;
+				if (seq8 == get_unaligned_le64(base + len - 1))
+					neg = (size_t)0 - 1;
+				c->p.f.hash_tab[FAST_HASH(seq8)] =
+					(size_t)(uintptr_t)(base + len) + neg;
+				c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+						deflate_length_slot[len]]++;
+				goto match_tail;
+			far_differs:
+				{
+					/*
+					 * As for a short match, the next bytes
+					 * come from a word whose address
+					 * doesn't depend on the length: the
+					 * word that differs, or the one 4
+					 * bytes later.
+					 */
+					const unsigned diff_bit = bsf64(x);
+					const u64 w0 = get_unaligned_le64(
+						base + len);
+					const u64 w4 = get_unaligned_le64(
+						base + len + 4);
 
-			/* Check if it's time to output another block. */
-		} while (in_next < in_max_block_end &&
-			 seq < &c->p.f.sequences[FAST_SEQ_STORE_LENGTH]);
+					/*
+					 * No branch: gcc makes a cmov of the
+					 * mask, clang of the unpredictable ?:.
+					 */
+#if defined(__clang__) && __has_builtin(__builtin_unpredictable)
+					seq8 = (__builtin_unpredictable(
+							(diff_bit & 32) != 0) ?
+						w4 : w0) >> (diff_bit & 24);
+#else
+					seq8 = (w0 ^ ((w0 ^ w4) & ((u64)0 -
+							(diff_bit >> 5)))) >>
+					       (diff_bit & 24);
+#endif
+					len += diff_bit >> 3;
+				}
+			}
+		long_tally:
+			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+					deflate_length_slot[len]]++;
+		match:
+			/* A match also inserts in_next + 2 and in_next + 3 */
+			c->p.f.hash_tab[h2] = pos1 + 1;
+			c->p.f.hash_tab[h3] = pos1 + 2;
+		match_tail:
+			h0 = FAST_HASH(seq8);
+			h1 = FAST_HASH(seq8 >> 8);
+			put_unaligned_le32(
+				deflate_tally_match_token(c, len,
+							  (u32)(0 - neg0)),
+				tok);
+			tok += 4;
+			in_next = base + len;
+			skip_from = (uintptr_t)in_next;
+		}
+		/*
+		 * Matches update only skip_from; in_limit catches up here, at
+		 * most once per FAST_SKIP_AFTER bytes.
+		 */
+		if (in_next < MIN(in_stop, FAST_SKIP_START)) {
+			in_limit = MIN(in_stop, FAST_SKIP_START);
+			goto next_run;
+		}
+		if (in_next < in_stop) {
+			/*
+			 * The loop stopped where skipping starts: skip, then
+			 * try two positions, unless too little of the block is
+			 * left.
+			 */
+			skip_from = (uintptr_t)in_stop - FAST_SKIP_AFTER;
+			if (in_stop - in_next > FAST_SKIP_LEN) {
+				const u8 * const end = in_next + FAST_SKIP_LEN;
 
-		deflate_finish_block(c, os, in_block_begin,
+				/*
+				 * Only count these literals.
+				 * deflate_fill_runs() writes their tokens if
+				 * the block is Huffman coded, which
+				 * incompressible data usually isn't.  Until
+				 * then, their space holds the run's position
+				 * and a link to the next run.
+				 */
+				if (c->p.f.runs_link != NULL)
+					put_unaligned_le32(tok - c->p.f.tokens,
+							   c->p.f.runs_link);
+				else
+					c->p.f.runs_head = tok - c->p.f.tokens;
+				put_unaligned_le32(in_next - in_block_begin,
+						   tok);
+				c->p.f.runs_link = tok + 4;
+				tok += 2 * FAST_SKIP_LEN;
+				STATIC_ASSERT(FAST_SKIP_LEN % 4 == 0);
+				do {
+					c->freqs.litlen[in_next[0]]++;
+					c->freqs.litlen[in_next[1]]++;
+					c->freqs.litlen[in_next[2]]++;
+					c->freqs.litlen[in_next[3]]++;
+					in_next += 4;
+				} while (in_next != end);
+				skip_from = (uintptr_t)(in_next + 2) -
+					    FAST_SKIP_AFTER;
+			}
+			in_limit = MIN(in_stop, FAST_SKIP_START);
+			goto next_run;
+		}
+		if (in_end - in_next < FAST_MIN_REMAINING) {
+			/* Too little input is left to look for matches. */
+			while (in_next != in_end)
+				FAST_LITERAL(*in_next++);
+		}
+
+		if (c->p.f.runs_link != NULL)
+			put_unaligned_le32(FAST_RUNS_END, c->p.f.runs_link);
+		c->tok_begin = c->p.f.tokens;
+		c->tok_end = tok;
+		deflate_finish_block(c, os_mem, in_block_begin,
 				     in_next - in_block_begin,
-				     c->p.f.sequences, in_next == in_end);
-	} while (in_next != in_end && !os->overflow);
+				     NULL, in_next == in_end);
+	} while (in_next != in_end && !os_mem->overflow);
 }
 
 /*
@@ -4344,6 +4939,10 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		       options->free_func : libdeflate_default_free_func;
 
 	c->compression_level = compression_level;
+	c->tok_end = NULL;
+#ifdef deflate_write_tokens_avx2
+	c->tok_avx2 = HAVE_AVX2(get_x86_cpu_features());
+#endif
 
 	/*
 	 * The higher the compression level, the more we should bother trying to
@@ -4358,8 +4957,7 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		break;
 	case 1:
 		c->impl = deflate_compress_fastest;
-		/* max_search_depth is unused. */
-		c->nice_match_length = 32;
+		/* max_search_depth and nice_match_length are unused. */
 		break;
 	case 2:
 		c->impl = deflate_compress_greedy;
