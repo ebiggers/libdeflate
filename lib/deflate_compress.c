@@ -1933,31 +1933,31 @@ deflate_precompute_huffman_header(struct libdeflate_compressor *c)
 /*
  * To make it faster to output matches, compute the "full" match length
  * codewords, i.e. the concatenation of the litlen codeword and the extra bits
- * for each possible match length.
+ * for each possible match length.  The symbols that the block uses are those
+ * listed in c->codes, the dynamic codes, even when @codes is the static codes,
+ * which use every symbol.
  */
 static void
 deflate_compute_full_len_codewords(struct libdeflate_compressor *c,
 				   const struct deflate_codes *codes)
 {
-	unsigned i = codes->num_used_litlen_syms;
-	unsigned slot;
+	const struct deflate_codes *used = &c->codes;
+	unsigned i = used->num_used_litlen_syms;
 
 	STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN +
 		      DEFLATE_MAX_EXTRA_LENGTH_BITS <= 32);
 
 	/*
 	 * Only the lengths whose symbols are used are needed, and small blocks
-	 * use few.  The length symbols are last in the list of used symbols,
-	 * except that the static codes also use the two symbols after them.
+	 * use few.  The length symbols are last in the list of used symbols.
 	 * Length 258, the last slot's, is also in the range of the slot before
 	 * it, so the slots must go in increasing order.
 	 */
-	while (i > 0 && codes->used_litlen_syms[i - 1] >= DEFLATE_FIRST_LEN_SYM)
+	while (i > 0 && used->used_litlen_syms[i - 1] >= DEFLATE_FIRST_LEN_SYM)
 		i--;
-	for (; i < codes->num_used_litlen_syms &&
-	       (slot = codes->used_litlen_syms[i] - DEFLATE_FIRST_LEN_SYM) <
-			ARRAY_LEN(deflate_length_slot_base); i++) {
-		unsigned litlen_sym = DEFLATE_FIRST_LEN_SYM + slot;
+	for (; i < used->num_used_litlen_syms; i++) {
+		unsigned litlen_sym = used->used_litlen_syms[i];
+		unsigned slot = litlen_sym - DEFLATE_FIRST_LEN_SYM;
 		u32 codeword = codes->codewords.litlen[litlen_sym];
 		unsigned len = codes->lens.litlen[litlen_sym];
 		unsigned num_extra_bits = deflate_extra_length_bits[slot];
