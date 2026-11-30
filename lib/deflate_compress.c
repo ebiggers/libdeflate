@@ -3068,7 +3068,7 @@ static const u8 *
 deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
 		      size_t in_nbytes)
 {
-	u16 * const tab = c->p.f.hash_tab;
+	u16 *tab = c->p.f.hash_tab;
 	size_t n;
 
 	STATIC_ASSERT(FAST_COPY_MAX <= FAST_COPY_BUF &&
@@ -3100,10 +3100,20 @@ deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
 		c->p.f.copy_pos = FAST_COPY_BUF;
 	}
 	/*
-	 * Point every bucket at the first byte: set 8 bytes of the table and
-	 * then keep doubling the part that is set.  That is as fast as
-	 * memset(), and a loop over the buckets isn't.
+	 * Point every bucket at the first byte.  On x86_64, rep stosq does this
+	 * fastest, because it writes whole cache lines without reading them
+	 * first.  It isn't used under MemorySanitizer, which doesn't see stores
+	 * made by asm.  Elsewhere, set 8 bytes of the table and then keep
+	 * doubling the part that is set: that is as fast as memset(), and a
+	 * loop over the buckets isn't.
 	 */
+#if defined(ARCH_X86_64) && (defined(__GNUC__) || defined(__clang__)) && \
+	!__has_feature(memory_sanitizer)
+	n = sizeof(c->p.f.hash_tab) / 8;
+	__asm__ volatile("rep stosq" : "+D" (tab), "+c" (n)
+			 : "a" (0x0001000100010001ULL * (u16)(uintptr_t)in)
+			 : "memory");
+#else
 	STATIC_ASSERT((sizeof(c->p.f.hash_tab) &
 		       (sizeof(c->p.f.hash_tab) - 1)) == 0);
 	for (n = 0; n < 4; n++)
@@ -3112,6 +3122,7 @@ deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
 	NO_UNROLL_LOOP
 	for (n = 4 * sizeof(tab[0]); n < sizeof(c->p.f.hash_tab); n *= 2)
 		memcpy((u8 *)tab + n, tab, n);
+#endif
 	return in;
 }
 
