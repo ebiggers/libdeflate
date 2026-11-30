@@ -58,6 +58,17 @@ deflate_fill_run_sse2(u8 * restrict tok, const u8 * restrict in)
 
 #if defined(ARCH_X86_64) && (defined(__GNUC__) || defined(__clang__))
 
+/* Gathers into a zero vector, so that no gather waits for the previous one */
+#define TOK_GATHER8(e_, idx_)						\
+__extension__ ({							\
+	__m256i ones_ = _mm256_set1_epi32(-1);				\
+									\
+	/* Hide the all-ones mask, so that the zero is kept */		\
+	__asm__("" : "+x" (ones_));					\
+	_mm256_mask_i32gather_epi32(_mm256_setzero_si256(),		\
+				    (const int *)(e_), (idx_), ones_, 4); \
+})
+
 /*
  * pshufb masks: the one at offset k moves bytes k and up to the start and
  * zeroes the rest.  The alignment keeps each 16-byte load in one cache line.
@@ -71,7 +82,7 @@ static const u8 _aligned_attribute(32) deflate_tail_shuffle[16 + 15] = {
 /*
  * Output a block's tokens with AVX2, eight at a time.  @e is the codeword
  * table, preceded by this function's scratch words.  Entries are looked up one
- * token at a time, as vector gathers are slow on many CPUs.
+ * token at a time, or gathered if @gather (see X86_CPU_FEATURE_GATHER).
  *
  * Each token's bits are assembled in a 32-bit lane, pairs of lanes are merged
  * into 64 bits, and pairs of those into each 128-bit half.  Each half is
@@ -86,7 +97,7 @@ static const u8 _aligned_attribute(32) deflate_tail_shuffle[16 + 15] = {
 static _target_attribute("avx2") void
 deflate_write_tokens_avx2(u32 * const e, const u8 * const tok,
 			  const u8 * const tok_end,
-			  struct deflate_output_bitstream *os)
+			  struct deflate_output_bitstream *os, const int gather)
 {
 	const __m256i zero = _mm256_setzero_si256();
 	const __m256i c64 = _mm256_set1_epi64x(64);
@@ -95,6 +106,12 @@ deflate_write_tokens_avx2(u32 * const e, const u8 * const tok,
 	/* The loop ends after outputting the eight that contain the end */
 	const uintptr_t tok_stop =
 		(uintptr_t)tok_end + (TOK_AHEAD - 1) * 8 * 4;
+	/*
+	 * Where each lookup method stops.  The unused one stops at 0, so a CPU
+	 * that doesn't gather makes no extra test per eight tokens.
+	 */
+	const uintptr_t lookup_end = gather ? 0 : (uintptr_t)tok_end;
+	const uintptr_t gather_end = gather ? (uintptr_t)tok_end : 0;
 	u8 * const base = os->next;
 	/* The position in the output, in bits from 'base' */
 	size_t pos = os->bitcount;
@@ -122,6 +139,7 @@ deflate_write_tokens_avx2(u32 * const e, const u8 * const tok,
 
 	STATIC_ASSERT(TOK_AREAS > TOK_AHEAD &&
 		      (TOK_AREAS & (TOK_AREAS - 1)) == 0);
+	ASSERT(tok != NULL);
 
 	/* Otherwise, clang peels the first lookups (no gcc pragma fits here) */
 #ifdef __clang__
@@ -129,7 +147,7 @@ deflate_write_tokens_avx2(u32 * const e, const u8 * const tok,
 #endif
 	for (;; tok_b += 8 * 4) {
 		/* Nothing is looked up past the eight with the end */
-		if (tok_b <= tok_end) {
+		if ((uintptr_t)tok_b <= lookup_end) {
 			u32 * const wl = TOK_WORDS(tok_b);
 			ptrdiff_t k = -8;
 
@@ -141,6 +159,18 @@ deflate_write_tokens_avx2(u32 * const e, const u8 * const tok,
 				wl[8 + k] = e[t0 & ((1 << TOK_X_SHIFT) - 1)];
 				wl[16 + k] = e[t0 >> TOK_B_SHIFT];
 			} while (++k != 0);
+		} else if ((uintptr_t)tok_b <= gather_end) {
+			u32 * const wl = TOK_WORDS(tok_b);
+			const __m256i tg = _mm256_loadu_si256(
+					(const __m256i *)tok_b);
+
+			_mm256_storeu_si256((__m256i *)wl,
+				TOK_GATHER8(e, _mm256_and_si256(tg,
+						_mm256_set1_epi32(
+						(1 << TOK_X_SHIFT) - 1))));
+			_mm256_storeu_si256((__m256i *)(wl + 8),
+				TOK_GATHER8(e, _mm256_srli_epi32(tg,
+						TOK_B_SHIFT)));
 		}
 		if (tok_b >= tok_first) {
 			const u8 * const tok_s = tok_b - TOK_AHEAD * 8 * 4;

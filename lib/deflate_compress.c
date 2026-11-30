@@ -607,11 +607,11 @@ struct libdeflate_compressor {
 	/* The current block's tokens, or tok_end == NULL if it has none */
 	u8 *tok_begin, *tok_end;
 	/*
-	 * For deflate_write_tokens_avx2(): whether the CPU supports it, and
-	 * whether to use it for the block being flushed.  The latter is a field
-	 * because deflate_flush_block() has no spare register.
+	 * For deflate_write_tokens_avx2(): whether the CPU supports it, whether
+	 * to gather, and whether to use it for the block being flushed.  The
+	 * last is a field because deflate_flush_block() has no spare register.
 	 */
-	bool tok_avx2, tok_vector;
+	bool tok_avx2, tok_gather, tok_vector;
 
 	/* Temporary space for block flushing */
 	union {
@@ -2367,7 +2367,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 			os->bitcount = bitcount;
 			os->next = out_next;
 			deflate_write_tokens_avx2(TOK_TABLE(c), tok, tok_end,
-						  os);
+						  os, c->tok_gather);
 			return;
 		}
 #endif
@@ -4941,7 +4941,12 @@ libdeflate_alloc_compressor_ex(int compression_level,
 	c->compression_level = compression_level;
 	c->tok_end = NULL;
 #ifdef deflate_write_tokens_avx2
-	c->tok_avx2 = HAVE_AVX2(get_x86_cpu_features());
+	{
+		const u32 features = get_x86_cpu_features();
+
+		c->tok_avx2 = HAVE_AVX2(features);
+		c->tok_gather = features & X86_CPU_FEATURE_GATHER;
+	}
 #endif
 
 	/*

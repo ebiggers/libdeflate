@@ -50,6 +50,13 @@
 #define X86_CPU_FEATURE_VPCLMULQDQ	(1 << 8)
 #define X86_CPU_FEATURE_AVX512VNNI	(1 << 9)
 #define X86_CPU_FEATURE_AVXVNNI		(1 << 10)
+/*
+ * GATHER indicates a CPU with fast AVX2 gathers: an Intel CPU from Alder Lake
+ * or Sapphire Rapids on, the first to have AVX-VNNI.  Gathers are slow on
+ * earlier Intel CPUs (from Skylake on, because of the "Downfall" mitigation)
+ * and on AMD CPUs.
+ */
+#define X86_CPU_FEATURE_GATHER		(1 << 11)
 
 #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
 /* Runtime x86 CPU feature detection is supported. */
