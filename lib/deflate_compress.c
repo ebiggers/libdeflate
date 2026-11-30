@@ -860,64 +860,20 @@ do {									\
 } while (0)
 
 /*
- * Given the binary tree node A[subtree_idx] whose children already satisfy the
- * maxheap property, swap the node with its greater child until it is greater
- * than or equal to both of its children, so that the maxheap property is
- * satisfied in the subtree rooted at A[subtree_idx].  'A' uses 1-based indices.
- */
-static void
-heapify_subtree(u32 A[], unsigned length, unsigned subtree_idx)
-{
-	unsigned parent_idx;
-	unsigned child_idx;
-	u32 v;
-
-	v = A[subtree_idx];
-	parent_idx = subtree_idx;
-	while ((child_idx = parent_idx * 2) <= length) {
-		if (child_idx < length && A[child_idx + 1] > A[child_idx])
-			child_idx++;
-		if (v >= A[child_idx])
-			break;
-		A[parent_idx] = A[child_idx];
-		parent_idx = child_idx;
-	}
-	A[parent_idx] = v;
-}
-
-/*
- * Rearrange the array 'A' so that it satisfies the maxheap property.
- * 'A' uses 1-based indices, so the children of A[i] are A[i*2] and A[i*2 + 1].
- */
-static void
-heapify_array(u32 A[], unsigned length)
-{
-	unsigned subtree_idx;
-
-	for (subtree_idx = length / 2; subtree_idx >= 1; subtree_idx--)
-		heapify_subtree(A, length, subtree_idx);
-}
-
-/*
  * Sort the array 'A', which contains 'length' unsigned 32-bit integers.
- *
- * Note: name this function heap_sort() instead of heapsort() to avoid colliding
- * with heapsort() from stdlib.h on BSD-derived systems.
+ * Insertion sort is fast for the few entries that sort_symbols() leaves to it.
  */
 static void
-heap_sort(u32 A[], unsigned length)
+insertion_sort(u32 A[], unsigned length)
 {
-	A--; /* Use 1-based indices  */
+	unsigned i, j;
 
-	heapify_array(A, length);
+	for (i = 1; i < length; i++) {
+		const u32 v = A[i];
 
-	while (length >= 2) {
-		u32 tmp = A[length];
-
-		A[length] = A[1];
-		A[1] = tmp;
-		length--;
-		heapify_subtree(A, length, 1);
+		for (j = i; j > 0 && A[j - 1] > v; j--)
+			A[j] = A[j - 1];
+		A[j] = v;
 	}
 }
 
@@ -968,10 +924,10 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[],
 	u16 counters[GET_NUM_COUNTERS(DEFLATE_MAX_NUM_SYMS)];
 
 	/*
-	 * We use heapsort, but with an added optimization.  Since often most
+	 * We use insertion sort, with an added optimization.  Since often most
 	 * symbol frequencies are low, we first do a count sort using a limited
 	 * number of counters.  High frequencies are counted in the last
-	 * counter, and only they will be sorted with heapsort.
+	 * counter, and only they will be sorted with insertion sort.
 	 *
 	 * Note: with more symbols, it is generally beneficial to have more
 	 * counters.  About 1 counter per symbol seems fastest.  The counters
@@ -1031,7 +987,7 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[],
 	}
 
 	/* Sort the symbols counted in the last counter. */
-	heap_sort(symout + num_used_syms - last_count, last_count);
+	insertion_sort(symout + num_used_syms - last_count, last_count);
 
 	return num_used_syms;
 }
@@ -1043,12 +999,12 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[],
  *	(a) takes advantage of the frequencies being already sorted;
  *	(b) only generates non-leaf nodes, since the non-leaf nodes of a Huffman
  *	    tree are sufficient to generate a canonical code;
- *	(c) Only stores parent pointers, not child pointers;
- *	(d) Produces the nodes in the same memory used for input frequency
- *	    information.
+ *	(c) stores, instead of child or parent pointers, only the number of
+ *	    non-leaf nodes that had a parent when each non-leaf node was
+ *	    created, from which compute_length_counts() derives the depths.
  *
- * Array 'A', which contains 'sym_count' entries, is used for both input and
- * output.  For this function, 'sym_count' must be at least 2.
+ * Array 'A', which contains 'sym_count' entries, is the input.  For this
+ * function, 'sym_count' must be at least 2.
  *
  * For input, the array must contain the frequencies of the symbols, sorted in
  * increasing order.  Specifically, each entry must contain a frequency left
@@ -1058,17 +1014,15 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[],
  * is concerned with frequencies only and keeps the symbols as-is.
  *
  * For output, this function will produce the non-leaf nodes of the Huffman
- * tree.  These nodes will be stored in the first (sym_count - 1) entries of the
- * array.  Entry A[sym_count - 2] will represent the root node.  Each other node
- * will contain the zero-based index of its parent node in 'A', left shifted by
- * NUM_SYMBOL_BITS bits.  The low NUM_SYMBOL_BITS bits of each entry in A will
- * be kept as-is.  Again, note that although these low bits will, in fact,
- * contain a symbol value, this symbol will have *no relationship* with the
- * Huffman tree node that happens to occupy the same slot.  This is because this
- * implementation only generates the non-leaf nodes of the tree.
+ * tree in 'nodes', which must have room for 'sym_count' entries, in the order
+ * they are created, so nodes[sym_count - 2] is the root.  Each node contains
+ * its frequency left shifted by NUM_SYMBOL_BITS bits and, in the low bits, its
+ * count: the number of nodes that had a parent when it was created.  Nodes get
+ * parents in the order they are created, so those are the nodes with lower
+ * indices than the count.
  */
 static void
-build_tree(u32 A[], unsigned sym_count)
+build_tree(const u32 A[], unsigned sym_count, u32 nodes[])
 {
 	const unsigned last_idx = sym_count - 1;
 
@@ -1081,43 +1035,46 @@ build_tree(u32 A[], unsigned sym_count)
 	 */
 	unsigned b = 0;
 
-	/* Index of the next spot for a non-leaf (will overwrite a leaf) */
+	/* Index of the next spot for a non-leaf */
 	unsigned e = 0;
+
+	/*
+	 * Entries of non-leaves not yet created compare higher than any
+	 * frequency, so the code below needs no bounds checks for them.
+	 */
+	memset(nodes, 0xFF, sym_count * sizeof(nodes[0]));
 
 	do {
 		u32 new_freq;
 
 		/*
 		 * Select the next two lowest frequency nodes among the leaves
-		 * A[i] and non-leaves A[b], and create a new node A[e] to be
-		 * their parent.  Set the new node's frequency to the sum of the
-		 * frequencies of its two children.
+		 * A[i] and non-leaves nodes[b], and create a new node nodes[e]
+		 * to be their parent.  Set the new node's frequency to the sum
+		 * of the frequencies of its two children.  A non-leaf's count
+		 * bits don't change how it compares with a leaf: a leaf still
+		 * wins a tie.
 		 *
 		 * Usually the next two lowest frequency nodes are of the same
 		 * type (leaf or non-leaf), so check those cases first.
 		 */
-		if (i + 1 <= last_idx &&
-		    (b == e || (A[i + 1] & FREQ_MASK) <= (A[b] & FREQ_MASK))) {
+		if (i + 1 <= last_idx && (A[i + 1] & FREQ_MASK) <= nodes[b]) {
 			/* Two leaves */
 			new_freq = (A[i] & FREQ_MASK) + (A[i + 1] & FREQ_MASK);
 			i += 2;
-		} else if (b + 2 <= e &&
-			   (i > last_idx ||
-			    (A[b + 1] & FREQ_MASK) < (A[i] & FREQ_MASK))) {
+		} else if (i > last_idx ||
+			   nodes[b + 1] < (A[i] & FREQ_MASK)) {
 			/* Two non-leaves */
-			new_freq = (A[b] & FREQ_MASK) + (A[b + 1] & FREQ_MASK);
-			A[b] = (e << NUM_SYMBOL_BITS) | (A[b] & SYMBOL_MASK);
-			A[b + 1] = (e << NUM_SYMBOL_BITS) |
-				   (A[b + 1] & SYMBOL_MASK);
+			new_freq = (nodes[b] & FREQ_MASK) +
+				   (nodes[b + 1] & FREQ_MASK);
 			b += 2;
 		} else {
 			/* One leaf and one non-leaf */
-			new_freq = (A[i] & FREQ_MASK) + (A[b] & FREQ_MASK);
-			A[b] = (e << NUM_SYMBOL_BITS) | (A[b] & SYMBOL_MASK);
+			new_freq = (A[i] & FREQ_MASK) + (nodes[b] & FREQ_MASK);
 			i++;
 			b++;
 		}
-		A[e] = new_freq | (A[e] & SYMBOL_MASK);
+		nodes[e] = new_freq | b;
 		/*
 		 * A binary tree with 'n' leaves has 'n - 1' non-leaves, so the
 		 * tree is complete once we've created 'n - 1' non-leaves.
@@ -1130,16 +1087,14 @@ build_tree(u32 A[], unsigned sym_count)
  * the number of codewords that should be assigned each possible length, taking
  * into account the length-limited constraint.
  *
- * @A
- *	The array produced by build_tree(), containing parent index information
- *	for the non-leaf nodes of the Huffman tree.  Each entry in this array is
- *	a node; a node's parent always has a greater index than that node
- *	itself.
+ * @nodes
+ *	The array produced by build_tree(), with the count of each non-leaf
+ *	node of the Huffman tree in the low NUM_SYMBOL_BITS bits of its entry.
+ *	A node's parent always has a greater index than that node itself.
  *
  * @root_idx
- *	The 0-based index of the root node in 'A', and consequently one less
- *	than the number of tree node entries in 'A'.  (Or, really 2 less than
- *	the actual length of 'A'.)
+ *	The 0-based index of the root node in 'nodes', and consequently one
+ *	less than the number of tree node entries in 'nodes'.
  *
  * @len_counts
  *	An array of length ('max_codeword_len' + 1) in which the number of
@@ -1149,8 +1104,8 @@ build_tree(u32 A[], unsigned sym_count)
  *	The maximum permissible codeword length.
  */
 static void
-compute_length_counts(const u32 A[], unsigned root_idx, unsigned len_counts[],
-		      unsigned max_codeword_len)
+compute_length_counts(const u32 nodes[], unsigned root_idx,
+		      unsigned len_counts[], unsigned max_codeword_len)
 {
 	unsigned first_node[DEFLATE_MAX_CODEWORD_LEN] = { 0 };
 	unsigned num_parents;
@@ -1182,23 +1137,19 @@ compute_length_counts(const u32 A[], unsigned root_idx, unsigned len_counts[],
 	 *     them, so a node's parent never has a lower index than the parent
 	 *     of a lower-indexed node.  Therefore the depths are nondecreasing
 	 *     in the traversal order, and the nodes at each depth have
-	 *     consecutive indices.  So a node is one deeper than the previous
-	 *     one exactly when its parent is below the lowest node at the
-	 *     previous one's parent depth ('first_node'), and for the nodes
-	 *     shallower than max_codeword_len, which come first, the number at
-	 *     each depth follows from 'first_node'.  That avoids storing depths
-	 *     and incrementing counters in memory, which would be slow since
-	 *     successive nodes often have the same depth.
+	 *     consecutive indices.  When the highest node at a depth was
+	 *     created, exactly the deeper nodes had parents, so its count is
+	 *     the lowest index at that depth ('first_node').  The number of
+	 *     nodes at each depth less than max_codeword_len follows, without
+	 *     storing depths or incrementing counters in memory, which would
+	 *     be slow because successive nodes often have the same depth.
 	 */
 
 	first_node[0] = root_idx;
-	depth = 1;
-	for (node = root_idx - 1; node >= 0; node--) {
-		if ((A[node] >> NUM_SYMBOL_BITS) < first_node[depth - 1] &&
-		    ++depth >= max_codeword_len)
-			break;
-		first_node[depth] = node;
-	}
+	for (depth = 1; depth < max_codeword_len; depth++)
+		first_node[depth] = first_node[depth - 1] == 0 ? 0 :
+			nodes[first_node[depth - 1] - 1] & SYMBOL_MASK;
+	node = (int)first_node[max_codeword_len - 1] - 1;
 
 	/*
 	 * For 1 <= len < max_codeword_len, the non-leaf nodes at depth 'len'
@@ -1477,14 +1428,14 @@ gen_codewords(u32 A[], const u8 lens[], const unsigned len_counts[],
  * depth (codeword length).  And this information can, in fact, be quickly
  * generated from the tree of non-leaves only.
  *
- * Furthermore, we can build this stripped-down Huffman tree directly in the
- * array in which the codewords are to be generated, provided that these array
- * slots are large enough to hold a symbol and frequency value.
+ * Furthermore, we can sort the symbols directly in the array in which the
+ * codewords are to be generated, provided that these array slots are large
+ * enough to hold a symbol and frequency value.
  *
  * Still furthermore, we don't even need to maintain explicit child pointers.
- * We only need the parent pointers, and even those can be overwritten in-place
- * with depth information as part of the process of extracting codeword lengths
- * from the tree.  So in summary, we do NOT need a big structure like:
+ * Nor do we need parent pointers: non-leaves get parents in the order they
+ * are created, so it's enough to record, for each one, how many had a parent
+ * when it was created.  So in summary, we do NOT need a big structure like:
  *
  *	struct huffman_tree_node {
  *		unsigned int symbol;
@@ -1507,6 +1458,7 @@ deflate_make_huffman_lens(unsigned num_syms, unsigned max_codeword_len,
 			  unsigned len_counts[], u16 used[])
 {
 	u32 *A = codewords;
+	u32 nodes[DEFLATE_MAX_NUM_SYMS];
 	unsigned num_used_syms;
 
 	STATIC_ASSERT(DEFLATE_MAX_NUM_SYMS <= 1 << NUM_SYMBOL_BITS);
@@ -1565,12 +1517,12 @@ deflate_make_huffman_lens(unsigned num_syms, unsigned max_codeword_len,
 	}
 
 	/*
-	 * Build a stripped-down version of the Huffman tree, sharing the array
-	 * 'A' with the symbol values.  Then extract length counts from the tree
-	 * and use them to assign the codeword lengths.
+	 * Build a stripped-down version of the Huffman tree.  Then extract
+	 * length counts from the tree and use them to assign the codeword
+	 * lengths.
 	 */
-	build_tree(A, num_used_syms);
-	compute_length_counts(A, num_used_syms - 2, len_counts,
+	build_tree(A, num_used_syms, nodes);
+	compute_length_counts(nodes, num_used_syms - 2, len_counts,
 			      max_codeword_len);
 	gen_lens(A, lens, len_counts, max_codeword_len);
 	return num_used_syms;
