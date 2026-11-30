@@ -103,7 +103,7 @@ ht_matchfinder_longest_match(struct ht_matchfinder * const mf,
 	/* This is assumed throughout this function. */
 	STATIC_ASSERT(HT_MATCHFINDER_MIN_MATCH_LEN == 4);
 
-	if (cur_pos == MATCHFINDER_WINDOW_SIZE) {
+	if (unlikely(cur_pos == MATCHFINDER_WINDOW_SIZE)) {
 		ht_matchfinder_slide_window(mf);
 		*in_base_p += MATCHFINDER_WINDOW_SIZE;
 		cur_pos = 0;
@@ -210,7 +210,7 @@ ht_matchfinder_skip_bytes(struct ht_matchfinder * const mf,
 	if (unlikely(count + HT_MATCHFINDER_REQUIRED_NBYTES > in_end - in_next))
 		return;
 
-	if (cur_pos + count - 1 >= MATCHFINDER_WINDOW_SIZE) {
+	if (unlikely(cur_pos + count - 1 >= MATCHFINDER_WINDOW_SIZE)) {
 		ht_matchfinder_slide_window(mf);
 		*in_base_p += MATCHFINDER_WINDOW_SIZE;
 		cur_pos -= MATCHFINDER_WINDOW_SIZE;

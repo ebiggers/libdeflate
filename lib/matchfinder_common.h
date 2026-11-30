@@ -133,7 +133,7 @@ matchfinder_init(mf_pos_t *data, size_t size)
  * must be a multiple of MATCHFINDER_SIZE_ALIGNMENT.
  */
 #ifndef matchfinder_rebase
-static forceinline void
+static NOINLINE MAYBE_UNUSED void
 matchfinder_rebase(mf_pos_t *data, size_t size)
 {
 	size_t num_entries = size / sizeof(*data);

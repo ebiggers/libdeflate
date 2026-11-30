@@ -70,7 +70,7 @@ matchfinder_init_rvv(mf_pos_t *p, size_t size)
 #define matchfinder_init matchfinder_init_rvv
 
 /* matchfinder_rebase() optimized using the RISC-V Vector Extension */
-static forceinline void
+static NOINLINE MAYBE_UNUSED void
 matchfinder_rebase_rvv(mf_pos_t *p, size_t size)
 {
 	const size_t vl = riscv_matchfinder_vl();
