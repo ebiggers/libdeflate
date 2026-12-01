@@ -3078,7 +3078,8 @@ deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
 	 * being at least 4 bytes long (see short_match), and on each position
 	 * in the table being at least 4 bytes before its input's end: the main
 	 * loop stops FAST_MIN_REMAINING - 1 bytes before the end and inserts
-	 * positions up to 3 bytes ahead.
+	 * positions up to 3 bytes ahead, and deflate_fastest_bounded() inserts
+	 * only such positions.
 	 */
 	ASSERT(lz_hash(0, FAST_HASH_ORDER) == 0);
 	STATIC_ASSERT(FAST_MIN_REMAINING - 1 - 3 >= 4);
@@ -3124,6 +3125,50 @@ deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
 		memcpy((u8 *)tab + n, tab, n);
 #endif
 	return in;
+}
+
+#define FAST_LITERAL(lit_)						\
+do {									\
+	const u32 lit__ = (lit_);					\
+									\
+	c->freqs.litlen[lit__]++;					\
+	put_unaligned_le32(TOK_ONE(lit__), tok);			\
+	tok += 4;							\
+} while (0)
+
+/*
+ * Compress in_next..in_end, the bytes at the end of an input where the main
+ * loop of deflate_compress_fastest() can't look, one position at a time.
+ */
+static u8 *
+deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
+			const u8 *in_next, const u8 *in_end)
+{
+	while (in_end - in_next >= 4) {
+		const u32 seq = get_unaligned_le32(in_next);
+		const size_t pos = (size_t)(uintptr_t)in_next;
+		u16 * const b = &c->p.f.hash_tab[lz_hash(seq, FAST_HASH_ORDER)];
+		const u8 * const m = in_next + (ptrdiff_t)((*b - pos) |
+				~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1));
+		u32 len = 4;
+
+		*b = pos;
+		if (get_unaligned_le32(m) != seq) {
+			FAST_LITERAL(*in_next++);
+			continue;
+		}
+		while (in_next + len != in_end && m[len] == in_next[len])
+			len++;
+		c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+				deflate_length_slot[len]]++;
+		put_unaligned_le32(deflate_tally_match_token(c, len,
+							     in_next - m), tok);
+		tok += 4;
+		in_next += len;
+	}
+	while (in_next != in_end)
+		FAST_LITERAL(*in_next++);
+	return tok;
 }
 
 /*
@@ -3184,14 +3229,6 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 		c->p.f.runs_link = NULL;
 
 #define FAST_HASH(seq_)		lz_hash((u32)(seq_), FAST_HASH_ORDER)
-#define FAST_LITERAL(lit_)						\
-do {									\
-	const u32 lit__ = (lit_);					\
-									\
-	c->freqs.litlen[lit__]++;					\
-	put_unaligned_le32(TOK_ONE(lit__), tok);			\
-	tok += 4;							\
-} while (0)
 
 		if (in_next == in_begin)
 			FAST_LITERAL(*in_next++);
@@ -3498,9 +3535,8 @@ do {									\
 			goto next_run;
 		}
 		if (in_end - in_next < FAST_MIN_REMAINING) {
-			/* Too little input is left to look for matches. */
-			while (in_next != in_end)
-				FAST_LITERAL(*in_next++);
+			tok = deflate_fastest_bounded(c, tok, in_next, in_end);
+			in_next = in_end;
 		}
 
 		if (c->p.f.runs_link != NULL)
