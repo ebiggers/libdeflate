@@ -632,6 +632,8 @@ struct libdeflate_compressor {
 	 * last is a field because deflate_flush_block() has no spare register.
 	 */
 	bool tok_avx2, tok_gather, tok_vector;
+	/* Whether no dynamic codes were built for the block being flushed */
+	bool no_dynamic;
 
 	/* Temporary space for block flushing */
 	union {
@@ -2156,16 +2158,19 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	ASSERT(out_next <= os->end);
 	ASSERT(!os->overflow);
 
-	/* Precompute the precode items and build the precode. */
-	deflate_precompute_huffman_header(c);
+	if (!c->no_dynamic) {
+		/* Precompute the precode items and build the precode. */
+		deflate_precompute_huffman_header(c);
 
-	/* Account for the cost of encoding dynamic Huffman codes. */
-	dynamic_cost += 5 + 5 + 4 + (3 * c->o.precode.num_explicit_lens);
-	for (sym = 0; sym < DEFLATE_NUM_PRECODE_SYMS; sym++) {
-		u32 extra = deflate_extra_precode_bits[sym];
+		/* Account for the cost of encoding dynamic Huffman codes. */
+		dynamic_cost += 5 + 5 + 4 +
+				(3 * c->o.precode.num_explicit_lens);
+		for (sym = 0; sym < DEFLATE_NUM_PRECODE_SYMS; sym++) {
+			u32 extra = deflate_extra_precode_bits[sym];
 
-		dynamic_cost += c->o.precode.freqs[sym] *
-				(extra + c->o.precode.lens[sym]);
+			dynamic_cost += c->o.precode.freqs[sym] *
+					(extra + c->o.precode.lens[sym]);
+		}
 	}
 
 	/*
@@ -2213,7 +2218,8 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	 * Choose and output the cheapest type of block.  If there is a tie,
 	 * prefer uncompressed, then static, then dynamic.
 	 */
-
+	if (c->no_dynamic)
+		dynamic_cost = UINT32_MAX;
 	best_cost = MIN(dynamic_cost, MIN(static_cost, uncompressed_cost));
 
 	/* If the block isn't going to fit, then stop early. */
@@ -3157,6 +3163,71 @@ do {									\
 	tok += 4;							\
 } while (0)
 
+/* f * log2(f) * 256, with log2 interpolated between powers of 2 (f >= 1) */
+static forceinline u32
+deflate_flog2f(u32 f)
+{
+	const unsigned b = bsr32(f);
+
+	return f * ((b << 8) + ((f << 8) >> b) - 256);
+}
+
+/*
+ * For a small block: return whether, by an estimate from its symbol
+ * frequencies, outputting it with the static codes or uncompressed is sure to
+ * be cheaper than with codes of its own, so that those codes needn't be built.
+ * Either way, list its used litlen symbols, which deflate_flush_block() needs.
+ * The estimate is the entropy plus a header cost fitted to the blocks of
+ * Silesia cut into 64 to 333 bytes, less a margin of 32 bits.
+ */
+static bool
+deflate_static_surely_best(struct libdeflate_compressor *c, u32 block_length)
+{
+	const u32 *freqs = c->freqs.litlen;
+	u16 *used = c->codes.used_litlen_syms;
+	unsigned n = 0, i, sym, prev = -1;
+	/* Bits with the static codes; extra bits; symbol counts; gaps */
+	u32 stat = 3, extra = 0, num_lit = 0, num_off = 0, used_off = 0;
+	u32 gaps = 0;
+	/* The sum of f * log2(f) * 256 over the used symbols */
+	u32 sum = 0;
+
+	for (sym = 0; sym < DEFLATE_NUM_LITLEN_SYMS; sym++) {
+		used[n] = sym;
+		n += (freqs[sym] != 0);
+	}
+	c->codes.num_used_litlen_syms = n;
+	for (i = 0; i < n; i++) {
+		const u32 f = freqs[used[i]];
+
+		sym = used[i];
+		num_lit += f;
+		sum += deflate_flog2f(f);
+		stat += f * c->static_codes.lens.litlen[sym];
+		if (sym >= DEFLATE_FIRST_LEN_SYM)
+			extra += f * deflate_extra_length_bits[
+					sym - DEFLATE_FIRST_LEN_SYM];
+		gaps += (sym != prev + 1);
+		prev = sym;
+	}
+	for (sym = 0; sym < DEFLATE_NUM_OFFSET_SYMS; sym++) {
+		const u32 f = c->freqs.offset[sym];
+
+		if (f != 0) {
+			num_off += f;
+			used_off++;
+			sum += deflate_flog2f(f);
+			extra += f * deflate_extra_offset_bits[sym];
+		}
+	}
+	stat += 5 * num_off;
+	return 256 * MIN(stat + extra, 8 * block_length + 42) + sum <=
+	       deflate_flog2f(num_lit) +
+	       (num_off ? deflate_flog2f(num_off) : 0) +
+	       256 * (96 + 5 * gaps + used_off) + 192 * num_lit +
+	       896 * num_off;
+}
+
 /* The length of the match at m for p, of at least 'len' bytes */
 static forceinline u32
 deflate_fastest_extend(const u8 *p, const u8 *m, u32 len, u32 max_len)
@@ -3638,9 +3709,15 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 			put_unaligned_le32(FAST_RUNS_END, c->p.f.runs_link);
 		c->tok_begin = c->p.f.tokens;
 		c->tok_end = tok;
-		deflate_finish_block(c, os_mem, in_block_begin,
-				     in_next - in_block_begin,
-				     NULL, in_next == in_end);
+		/* Like deflate_finish_block(), but may skip the codes */
+		c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
+		c->no_dynamic = small && deflate_static_surely_best(
+					c, in_next - in_block_begin);
+		if (!c->no_dynamic)
+			deflate_make_huffman_codes(&c->freqs, &c->codes);
+		deflate_flush_block(c, os_mem, in_block_begin,
+				    in_next - in_block_begin,
+				    NULL, in_next == in_end);
 	} while (in_next != in_end && !os_mem->overflow);
 
 	/* Zero the input's copy: see deflate_fastest_begin() */
@@ -5154,6 +5231,7 @@ libdeflate_alloc_compressor_ex(int compression_level,
 
 	c->compression_level = compression_level;
 	c->tok_end = NULL;
+	c->no_dynamic = false;
 #ifdef deflate_write_tokens_avx2
 	{
 		const u32 features = get_x86_cpu_features();
