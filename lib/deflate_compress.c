@@ -703,6 +703,9 @@ struct libdeflate_compressor {
 			u32 copy_pos;
 			u8 copy_buf[FAST_COPY_BUF];
 
+			/* Small inputs: the litlen symbols used, as bits */
+			u64 used_map[(DEFLATE_NUM_LITLEN_SYMS + 63) / 64];
+
 		} f; /* (f)astest */
 
 	#if SUPPORT_NEAR_OPTIMAL_PARSING
@@ -3181,10 +3184,12 @@ deflate_flog2f(u32 f)
  * Silesia cut into 64 to 333 bytes, less a margin of 32 bits.
  */
 static bool
-deflate_static_surely_best(struct libdeflate_compressor *c, u32 block_length)
+deflate_static_surely_best(struct libdeflate_compressor *c,
+			   const u8 *block_begin, u32 block_length)
 {
 	const u32 *freqs = c->freqs.litlen;
 	u16 *used = c->codes.used_litlen_syms;
+	u64 * const map = c->p.f.used_map;
 	unsigned n = 0, i, sym, prev = -1;
 	/* Bits with the static codes; extra bits; symbol counts; gaps */
 	u32 stat = 3, extra = 0, num_lit = 0, num_off = 0, used_off = 0;
@@ -3192,24 +3197,27 @@ deflate_static_surely_best(struct libdeflate_compressor *c, u32 block_length)
 	/* The sum of f * log2(f) * 256 over the used symbols */
 	u32 sum = 0;
 
-	for (sym = 0; sym < DEFLATE_NUM_LITLEN_SYMS; sym++) {
-		used[n] = sym;
-		n += (freqs[sym] != 0);
+	/* The symbols that deflate_fastest_bounded() didn't note */
+	map[block_begin[0] / 64] |= (u64)1 << (block_begin[0] % 64);
+	map[DEFLATE_END_OF_BLOCK / 64] |= (u64)1 << (DEFLATE_END_OF_BLOCK % 64);
+	for (i = 0; i < ARRAY_LEN(c->p.f.used_map); i++) {
+		u64 bits = map[i];
+
+		for (; bits != 0; bits &= bits - 1) {
+			const u32 f = freqs[sym = 64 * i + bsf64(bits)];
+
+			used[n++] = sym;
+			num_lit += f;
+			sum += deflate_flog2f(f);
+			stat += f * c->static_codes.lens.litlen[sym];
+			if (sym >= DEFLATE_FIRST_LEN_SYM)
+				extra += f * deflate_extra_length_bits[
+						sym - DEFLATE_FIRST_LEN_SYM];
+			gaps += (sym != prev + 1);
+			prev = sym;
+		}
 	}
 	c->codes.num_used_litlen_syms = n;
-	for (i = 0; i < n; i++) {
-		const u32 f = freqs[used[i]];
-
-		sym = used[i];
-		num_lit += f;
-		sum += deflate_flog2f(f);
-		stat += f * c->static_codes.lens.litlen[sym];
-		if (sym >= DEFLATE_FIRST_LEN_SYM)
-			extra += f * deflate_extra_length_bits[
-					sym - DEFLATE_FIRST_LEN_SYM];
-		gaps += (sym != prev + 1);
-		prev = sym;
-	}
 	for (sym = 0; sym < DEFLATE_NUM_OFFSET_SYMS; sym++) {
 		const u32 f = c->freqs.offset[sym];
 
@@ -3256,8 +3264,11 @@ static u8 *
 deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
 			const u8 *in_next, const u8 *in_end, bool small)
 {
+#define FAST_NOTE(sym_)	\
+	(c->p.f.used_map[(sym_) / 64] |= (u64)1 << ((sym_) % 64))
 	/* A match deferred from the previous position, if prev_len != 0 */
 	u32 prev_len = 0, prev_dist = 0;
+	unsigned sym;
 
 	while (in_end - in_next >= 4) {
 		const u32 seq = get_unaligned_le32(in_next);
@@ -3298,9 +3309,11 @@ deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
 				n = 2;
 				goto emit;
 			}
+			FAST_NOTE(in_next[-1]);
 			FAST_LITERAL(in_next[-1]);
 			prev_len = 0;
 		} else if (len == 0) {
+			FAST_NOTE(*in_next);
 			FAST_LITERAL(*in_next++);
 			continue;
 		} else if (small && len < FAST_LAZY_LEN &&
@@ -3312,8 +3325,9 @@ deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
 		}
 		n = 1;
 	emit:
-		c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
-				deflate_length_slot[len]]++;
+		sym = DEFLATE_FIRST_LEN_SYM + deflate_length_slot[len];
+		c->freqs.litlen[sym]++;
+		FAST_NOTE(sym);
 		put_unaligned_le32(deflate_tally_match_token(c, len,
 							     in_next - m), tok);
 		tok += 4;
@@ -3328,8 +3342,10 @@ deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
 		}
 		in_next += len;
 	}
-	while (in_next != in_end)
+	while (in_next != in_end) {
+		FAST_NOTE(*in_next);
 		FAST_LITERAL(*in_next++);
+	}
 	return tok;
 }
 
@@ -3376,6 +3392,8 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 	/* Used only when a block ends, so kept in memory, not in a register */
 	struct deflate_output_bitstream * volatile const os_mem = os;
 
+	if (small)
+		memset(c->p.f.used_map, 0, sizeof(c->p.f.used_map));
 	do {
 		/* Starting a new DEFLATE block */
 
@@ -3711,8 +3729,9 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 		c->tok_end = tok;
 		/* Like deflate_finish_block(), but may skip the codes */
 		c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
-		c->no_dynamic = small && deflate_static_surely_best(
-					c, in_next - in_block_begin);
+		c->no_dynamic = small &&
+			deflate_static_surely_best(c, in_block_begin,
+						   in_next - in_block_begin);
 		if (!c->no_dynamic)
 			deflate_make_huffman_codes(&c->freqs, &c->codes);
 		deflate_flush_block(c, os_mem, in_block_begin,
