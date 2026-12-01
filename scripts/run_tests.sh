@@ -376,6 +376,12 @@ freestanding_test()
 		ldd $SHLIB
 		return 1
 	fi
+
+	CFLAGS="$CFLAGS -DLIBDEFLATE_NO_LIBC_FALLBACKS" \
+		build_and_run_tests --quick -DLIBDEFLATE_FREESTANDING=1
+	if nm $SHLIB build/libdeflate.a | grep -E ' [TtW] _?(memset|memcpy|memmove|memcmp)$'; then
+		fail "Freestanding library defines libc functions despite LIBDEFLATE_NO_LIBC_FALLBACKS"
+	fi
 }
 TEST_FUNCS+=(freestanding_test)
 

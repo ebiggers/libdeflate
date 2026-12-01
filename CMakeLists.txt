@@ -47,7 +47,11 @@ option(LIBDEFLATE_GZIP_SUPPORT "Support the gzip format" ON)
 option(LIBDEFLATE_FREESTANDING
        "Build a freestanding library, i.e. a library that doesn't link to any
        libc functions like malloc(), free(), and memcpy().  Library users will
-       need to provide a custom memory allocator." OFF)
+       need to provide a custom memory allocator.  If your environment already
+       provides memset(), memcpy(), memmove(), and memcmp(), you should also
+       define the C preprocessor macro LIBDEFLATE_NO_LIBC_FALLBACKS (e.g. via
+       -DCMAKE_C_FLAGS=-DLIBDEFLATE_NO_LIBC_FALLBACKS) to omit libdeflate's
+       weak fallback definitions." OFF)
 option(LIBDEFLATE_BUILD_GZIP "Build the libdeflate-gzip program" ON)
 option(LIBDEFLATE_BUILD_TESTS "Build the test programs" OFF)
 option(LIBDEFLATE_USE_SHARED_LIB

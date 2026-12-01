@@ -79,7 +79,10 @@ about excluding irrelevant architecture-specific code, as this is already
 handled in the source files themselves using `#ifdef`s.
 
 If you are doing a freestanding build with `-ffreestanding`, you must add
-`-DFREESTANDING` as well (matching what the `CMakeLists.txt` does).
+`-DFREESTANDING` as well (matching what the `CMakeLists.txt` does).  If your
+freestanding environment provides the `memset()`, `memcpy()`, `memmove()`, and
+`memcmp()` functions, then you should also add `-DLIBDEFLATE_NO_LIBC_FALLBACKS`
+to omit libdeflate's fallback definitions (weak symbols) for those functions.
 
 ## Supported compilers
 

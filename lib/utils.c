@@ -75,8 +75,10 @@ libdeflate_set_memory_allocator(malloc_func_t malloc_func,
  * Implementations of libc functions for freestanding library builds.
  * Normal library builds don't use these.  Not optimized yet; usually the
  * compiler expands these functions and doesn't actually call them anyway.
+ * Define LIBDEFLATE_NO_LIBC_FALLBACKS to omit these if the environment already
+ * provides them.
  */
-#ifdef FREESTANDING
+#if defined(FREESTANDING) && !defined(LIBDEFLATE_NO_LIBC_FALLBACKS)
 #undef memset
 void * __attribute__((weak))
 memset(void *s, int c, size_t n)
@@ -132,7 +134,7 @@ memcmp(const void *s1, const void *s2, size_t n)
 	}
 	return 0;
 }
-#endif /* FREESTANDING */
+#endif /* FREESTANDING && !LIBDEFLATE_NO_LIBC_FALLBACKS */
 
 #ifdef LIBDEFLATE_ENABLE_ASSERTIONS
 #include <stdio.h>
