@@ -13,8 +13,8 @@ extern "C" {
 #endif
 
 #define LIBDEFLATE_VERSION_MAJOR	1
-#define LIBDEFLATE_VERSION_MINOR	26
-#define LIBDEFLATE_VERSION_STRING	"1.26"
+#define LIBDEFLATE_VERSION_MINOR	27
+#define LIBDEFLATE_VERSION_STRING	"1.27"
 
 /*
  * Users of libdeflate.dll on Windows can define LIBDEFLATE_DLL to cause

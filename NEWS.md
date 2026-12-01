@@ -1,6 +1,6 @@
 # libdeflate release notes
 
-## [git master branch]
+## Version 1.27
 
 * Significantly improved compression and decompression performance, due to a
   variety of different optimizations.
@@ -12,14 +12,14 @@
 
   | Level | Compression | Decompression |
   |------:|------------:|--------------:|
-  |     5 |      +7.24% |       +21.97% |
-  |     6 |     +19.97% |       +22.01% |
-  |     7 |     +39.34% |       +22.04% |
-  |     8 |     +54.09% |       +22.02% |
-  |     9 |     +61.55% |       +22.74% |
-  |    10 |     +31.18% |       +22.40% |
-  |    11 |     +50.61% |       +21.71% |
-  |    12 |     +67.02% |       +21.42% |
+  |     5 |      +4.98% |       +19.37% |
+  |     6 |     +19.08% |       +21.21% |
+  |     7 |     +35.79% |       +20.99% |
+  |     8 |     +53.32% |       +21.18% |
+  |     9 |     +62.10% |       +21.39% |
+  |    10 |     +30.04% |       +20.93% |
+  |    11 |     +50.04% |       +21.79% |
+  |    12 |     +66.41% |       +20.86% |
 
   ARM64 got much faster as well.
 
@@ -55,6 +55,8 @@
 
 * The `*_compress_bound()` functions now clamp the returned size to `SIZE_MAX`
   if the computed size would have been greater than that.
+
+* Added `-DLIBDEFLATE_NO_LIBC_FALLBACKS` support for freestanding builds.
 
 ## Version 1.26
 
