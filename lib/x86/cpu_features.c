@@ -84,6 +84,7 @@ static const struct cpu_feature x86_cpu_feature_table[] = {
 	{X86_CPU_FEATURE_VPCLMULQDQ,	"vpclmulqdq"},
 	{X86_CPU_FEATURE_AVX512VNNI,	"avx512_vnni"},
 	{X86_CPU_FEATURE_AVXVNNI,	"avx_vnni"},
+	{X86_CPU_FEATURE_GATHER,	"gather"},
 };
 
 LIBDEFLATE_ATOMIC(u32) libdeflate_x86_cpu_features = 0;
@@ -115,12 +116,12 @@ os_supports_avx512(u64 xcr0)
  * the performance of workloads that use ZMM registers only occasionally.
  */
 static inline bool
-allow_512bit_vectors(const u32 manufacturer[3], u32 family, u32 model)
+allow_512bit_vectors(bool is_intel, u32 family, u32 model)
 {
 #ifdef TEST_SUPPORT__DO_NOT_USE
 	return true;
 #endif
-	if (memcmp(manufacturer, "GenuineIntel", 12) != 0)
+	if (!is_intel)
 		return true;
 	if (family != 6)
 		return true;
@@ -141,6 +142,7 @@ void libdeflate_init_x86_cpu_features(void)
 {
 	u32 max_leaf;
 	u32 manufacturer[3];
+	bool is_intel;
 	u32 family, model;
 	u32 a, b, c, d;
 	u64 xcr0 = 0;
@@ -150,6 +152,10 @@ void libdeflate_init_x86_cpu_features(void)
 	/* EAX=0: Highest Function Parameter and Manufacturer ID */
 	cpuid(0, 0, &max_leaf, &manufacturer[0], &manufacturer[2],
 	      &manufacturer[1]);
+	/* "GenuineIntel" */
+	is_intel = (manufacturer[0] == 0x756e6547) &
+		   (manufacturer[1] == 0x49656e69) &
+		   (manufacturer[2] == 0x6c65746e);
 	if (max_leaf < 1)
 		goto out;
 
@@ -209,7 +215,7 @@ void libdeflate_init_x86_cpu_features(void)
 			features |= X86_CPU_FEATURE_VPCLMULQDQ;
 	}
 	if (os_supports_avx512(xcr0)) {
-		if (allow_512bit_vectors(manufacturer, family, model))
+		if (allow_512bit_vectors(is_intel, family, model))
 			features |= X86_CPU_FEATURE_ZMM;
 		if (b & (1 << 30))
 			features |= X86_CPU_FEATURE_AVX512BW;
@@ -221,8 +227,12 @@ void libdeflate_init_x86_cpu_features(void)
 
 	/* EAX=7, ECX=1: Extended Features */
 	cpuid(7, 1, &a, &b, &c, &d);
-	if ((a & (1 << 4)) && ((xcr0 & 0x6) == 0x6))
+	if ((a & (1 << 4)) && ((xcr0 & 0x6) == 0x6)) {
 		features |= X86_CPU_FEATURE_AVXVNNI;
+		/* See X86_CPU_FEATURE_GATHER. */
+		if (is_intel)
+			features |= X86_CPU_FEATURE_GATHER;
+	}
 
 out:
 	disable_cpu_features_for_testing(&features, x86_cpu_feature_table,
