@@ -3519,11 +3519,15 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 		short_match:
 			/*
 			 * The next hashes come from bytes whose address doesn't
-			 * depend on the match length.
+			 * depend on the match length, except on 32-bit targets,
+			 * which would shift 64 bits in steps or call a helper.
 			 */
 			len = n >> 3;
 			ASSERT(len >= 4);
-			seq8 = get_unaligned_le64(base + 4) >> (n & 24);
+			if (sizeof(void *) < 8)
+				seq8 = get_unaligned_le64(base + len);
+			else
+				seq8 = get_unaligned_le64(base + 4) >> (n & 24);
 			/* Lengths 3 to 10 have a symbol each */
 			STATIC_ASSERT(DEFLATE_MIN_MATCH_LEN == 3);
 			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM - 3 + len]++;
@@ -3648,6 +3652,9 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 					       (diff_bit & 24);
 #endif
 					len += diff_bit >> 3;
+					if (sizeof(void *) < 8)
+						seq8 = get_unaligned_le64(
+							base + len);
 				}
 			}
 		long_tally:
