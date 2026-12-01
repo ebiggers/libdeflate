@@ -377,11 +377,13 @@ freestanding_test()
 		return 1
 	fi
 
-	CFLAGS="$CFLAGS -DLIBDEFLATE_NO_MEM_FUNCS" \
+	CFLAGS="$CFLAGS -DLIBDEFLATE_NO_LIBC_FUNCS" \
 		build_and_run_tests --quick -DLIBDEFLATE_FREESTANDING=1
-	if nm $SHLIB | grep -E ' [TtW] (memset|memcpy|memmove|memcmp)$'; then
-		fail "Freestanding library defines memory functions despite opt-out"
-	fi
+	for lib in build/libdeflate.a "$SHLIB"; do
+		if nm "$lib" | grep -E ' [TtW] (memset|memcpy|memmove|memcmp)$'; then
+			fail "$lib defines memory functions despite opt-out"
+		fi
+	done
 }
 TEST_FUNCS+=(freestanding_test)
 

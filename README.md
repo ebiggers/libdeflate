@@ -82,11 +82,8 @@ If you are doing a freestanding build with `-ffreestanding`, you must add
 `-DFREESTANDING` as well (matching what the `CMakeLists.txt` does).
 
 Freestanding builds include weak definitions of `memset`, `memcpy`, `memmove`,
-and `memcmp`.  If your toolchain supplies these functions, add
-`-DLIBDEFLATE_NO_MEM_FUNCS` to omit libdeflate's definitions.  The final program
-must then provide these functions.  This keeps the allocator utilities in
-`lib/utils.c`; it does not change the need to supply an allocator in freestanding
-builds.
+and `memcmp`.  Define `LIBDEFLATE_NO_LIBC_FUNCS` to omit these definitions
+when your environment provides them.
 
 ## Supported compilers
 
