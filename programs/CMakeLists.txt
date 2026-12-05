@@ -98,6 +98,7 @@ if(LIBDEFLATE_BUILD_TESTS)
     # Build the unit test programs and register them with CTest.
     set(UNIT_TEST_PROGS
         test_checksums
+        test_compressor_reuse
         test_custom_malloc
         test_fastloop
         test_incomplete_codes
