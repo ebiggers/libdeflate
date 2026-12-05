@@ -122,6 +122,13 @@
 	  (1UL << HC_MATCHFINDER_HASH4_ORDER)) * sizeof(mf_pos_t))
 
 /*
+ * Inputs of at most this many bytes reset only the hash buckets that they can
+ * access, rather than the whole hash tables; see hc_matchfinder_init().  Above
+ * this size, resetting the whole tables is about as fast or faster.
+ */
+#define HC_MATCHFINDER_SPARSE_INIT_MAX_NBYTES	2048
+
+/*
  * Type of a multi-hop link in 'next_tab'.  This is 'machine_word_t', annotated
  * with 'may_alias' because matchfinder_rebase() accesses it as 'mf_pos_t'.
  */
@@ -232,14 +239,45 @@ hc_matchfinder_prepend(struct hc_matchfinder *mf, u32 cur_pos,
 	return old_first_link;
 }
 
-/* Prepare the matchfinder for a new input buffer.  */
+/*
+ * Prepare the matchfinder for the input buffer @in of @in_nbytes bytes.
+ *
+ * Normally this resets the whole hash tables.  But a small input can access
+ * only the buckets for the hash codes of its own 4-byte sequences, plus bucket
+ * 0 since the compressors start with next_hashes = {0, 0}.  So for small
+ * inputs, reset just those buckets.  The other buckets may still contain
+ * positions from a previous input, but they will never be read.  Small inputs
+ * are also too short for hc_matchfinder_slide_window() to be called, which
+ * would read every bucket.
+ */
 static forceinline void
-hc_matchfinder_init(struct hc_matchfinder *mf, bool multi_hop)
+hc_matchfinder_init(struct hc_matchfinder *mf, const u8 *in, size_t in_nbytes,
+		    bool multi_hop)
 {
 	STATIC_ASSERT(HC_MATCHFINDER_TOTAL_HASH_SIZE %
 		      MATCHFINDER_SIZE_ALIGNMENT == 0);
+	STATIC_ASSERT(HC_MATCHFINDER_SPARSE_INIT_MAX_NBYTES <
+		      MATCHFINDER_WINDOW_SIZE);
 
-	matchfinder_init((mf_pos_t *)mf, HC_MATCHFINDER_TOTAL_HASH_SIZE);
+	if (in_nbytes <= HC_MATCHFINDER_SPARSE_INIT_MAX_NBYTES) {
+		size_t i;
+
+		mf->hash3_tab[0] = MATCHFINDER_INITVAL;
+		mf->hash4_tab[0] = MATCHFINDER_INITVAL;
+		for (i = 0; i + 4 <= in_nbytes; i++) {
+			u32 seq = get_unaligned_le32(&in[i]);
+
+			mf->hash3_tab[lz_hash(seq & 0xFFFFFF,
+					      HC_MATCHFINDER_HASH3_ORDER)] =
+				MATCHFINDER_INITVAL;
+			mf->hash4_tab[lz_hash(seq,
+					      HC_MATCHFINDER_HASH4_ORDER)] =
+				MATCHFINDER_INITVAL;
+		}
+	} else {
+		matchfinder_init((mf_pos_t *)mf,
+				 HC_MATCHFINDER_TOTAL_HASH_SIZE);
+	}
 
 	/*
 	 * With multi-hop links, the first node inserted will have the link of

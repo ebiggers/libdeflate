@@ -2748,7 +2748,7 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 	u32 nice_len = MIN(c->nice_match_length, max_len);
 	u32 next_hashes[2] = {0, 0};
 
-	hc_matchfinder_init(&c->p.g.hc_mf, GREEDY_MULTI_HOP);
+	hc_matchfinder_init(&c->p.g.hc_mf, in, in_nbytes, GREEDY_MULTI_HOP);
 
 	do {
 		/* Starting a new DEFLATE block */
@@ -2826,7 +2826,7 @@ deflate_compress_lazy_generic(struct libdeflate_compressor * restrict c,
 	u32 nice_len = MIN(c->nice_match_length, max_len);
 	u32 next_hashes[2] = {0, 0};
 
-	hc_matchfinder_init(&c->p.g.hc_mf, LAZY_MULTI_HOP);
+	hc_matchfinder_init(&c->p.g.hc_mf, in, in_nbytes, LAZY_MULTI_HOP);
 
 	do {
 		/* Starting a new DEFLATE block */
@@ -3896,7 +3896,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 	u32 next_hashes[2] = {0, 0};
 	bool prev_block_used_only_literals = false;
 
-	bt_matchfinder_init(&c->p.n.bt_mf);
+	bt_matchfinder_init(&c->p.n.bt_mf, in, in_nbytes);
 	deflate_near_optimal_init_stats(c);
 
 	do {

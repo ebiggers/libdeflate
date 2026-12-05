@@ -75,6 +75,14 @@
 	(((1UL << BT_MATCHFINDER_HASH3_ORDER) * BT_MATCHFINDER_HASH3_WAYS + \
 	  (1UL << BT_MATCHFINDER_HASH4_ORDER)) * sizeof(mf_pos_t))
 
+/*
+ * Inputs of at most this many bytes reset only the hash buckets that they can
+ * access, rather than the whole hash tables; see bt_matchfinder_init().  This
+ * is larger than HC_MATCHFINDER_SPARSE_INIT_MAX_NBYTES because the hash tables
+ * are twice as large.
+ */
+#define BT_MATCHFINDER_SPARSE_INIT_MAX_NBYTES	4096
+
 /* Representation of a match found by the bt_matchfinder  */
 struct lz_match {
 
@@ -100,14 +108,41 @@ struct MATCHFINDER_ALIGNED bt_matchfinder {
 	mf_pos_t child_tab[2UL * MATCHFINDER_WINDOW_SIZE];
 };
 
-/* Prepare the matchfinder for a new input buffer.  */
+/*
+ * Prepare the matchfinder for the input buffer @in of @in_nbytes bytes.
+ *
+ * As in hc_matchfinder_init(), small inputs reset only the hash buckets that
+ * they can access: those for the hash codes of their own 4-byte sequences, and
+ * bucket 0.
+ */
 static forceinline void
-bt_matchfinder_init(struct bt_matchfinder *mf)
+bt_matchfinder_init(struct bt_matchfinder *mf, const u8 *in, size_t in_nbytes)
 {
 	STATIC_ASSERT(BT_MATCHFINDER_TOTAL_HASH_SIZE %
 		      MATCHFINDER_SIZE_ALIGNMENT == 0);
+	STATIC_ASSERT(BT_MATCHFINDER_SPARSE_INIT_MAX_NBYTES <
+		      MATCHFINDER_WINDOW_SIZE);
 
-	matchfinder_init((mf_pos_t *)mf, BT_MATCHFINDER_TOTAL_HASH_SIZE);
+	if (in_nbytes <= BT_MATCHFINDER_SPARSE_INIT_MAX_NBYTES) {
+		size_t i;
+
+		mf->hash3_tab[0][0] = MATCHFINDER_INITVAL;
+		mf->hash3_tab[0][1] = MATCHFINDER_INITVAL;
+		mf->hash4_tab[0] = MATCHFINDER_INITVAL;
+		for (i = 0; i + 4 <= in_nbytes; i++) {
+			u32 seq = get_unaligned_le32(&in[i]);
+			u32 hash3 = lz_hash(seq & 0xFFFFFF,
+					    BT_MATCHFINDER_HASH3_ORDER);
+
+			mf->hash3_tab[hash3][0] = MATCHFINDER_INITVAL;
+			mf->hash3_tab[hash3][1] = MATCHFINDER_INITVAL;
+			mf->hash4_tab[lz_hash(seq, BT_MATCHFINDER_HASH4_ORDER)] =
+				MATCHFINDER_INITVAL;
+		}
+	} else {
+		matchfinder_init((mf_pos_t *)mf,
+				 BT_MATCHFINDER_TOTAL_HASH_SIZE);
+	}
 }
 
 static forceinline void
