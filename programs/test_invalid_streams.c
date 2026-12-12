@@ -88,7 +88,12 @@ assert_decompression_error(const u8 *in, size_t in_nbytes)
 	z.next_out = large_out;
 	z.avail_out = 16384;
 	zres = inflate(&z, Z_FINISH);
+#if defined(__s390x__) || defined(__zarch__) || defined(__SYSC_ZARCH__)
+	/* zlib-ng uses DFLTCC, which accepts some invalid streams. */
+	(void) zres;
+#else
 	ASSERT(zres == Z_DATA_ERROR);
+#endif
 	inflateEnd(&z);
 	free(large_out);
 }
