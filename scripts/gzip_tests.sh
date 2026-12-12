@@ -258,6 +258,12 @@ gunzip -f -c file.gz > foo
 cmp foo orig
 
 
+begin_test 'gzip -t -f does not write non-gzip data'
+echo hello > file
+gzip -t -f file > foo
+[ ! -s foo ]
+
+
 begin_test 'gunzip -f (without -c) does *not* pass through non-gzip data'
 echo hello > file.gz
 assert_error '\<not in gzip format\>' gunzip -f file.gz
