@@ -3695,6 +3695,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 	u32 i;
 
 	ASSERT(block_length >= 1 && block_length <= MAX_BLOCK_LENGTH);
+	*used_only_literals = false;
 
 	/*
 	 * On some data, using only literals (no matches) ends up being better
@@ -3734,7 +3735,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 	 * if the block is small.  So, if the block is sufficiently small, find
 	 * the optimal static block solution and remember its cost.
 	 */
-	if (block_length <= c->p.n.max_len_to_optimize_static_block) {
+	if (block_length <= MAX(c->p.n.max_len_to_optimize_static_block, 128)) {
 		/* Save c->p.n.costs temporarily. */
 		c->p.n.costs_saved = c->p.n.costs;
 
@@ -3742,6 +3743,10 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		static_cost = deflate_find_min_cost_path(c, block_length,
 							 cache_ptr) / BIT_COST;
 		static_cost += 7; /* for the end-of-block symbol */
+		/* Past the level's limit, the block is tiny: skip dynamic codes. */
+		if (block_length > c->p.n.max_len_to_optimize_static_block &&
+		    static_cost <= only_lits_cost)
+			goto out;
 
 		/* Restore c->p.n.costs. */
 		c->p.n.costs = c->p.n.costs_saved;
@@ -3791,7 +3796,6 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		 memcmp(&c->p.n.costs, &c->p.n.costs_saved,
 			sizeof(c->p.n.costs)) != 0);
 
-	*used_only_literals = false;
 	if (MIN(only_lits_cost, static_cost) < best_true_cost) {
 		if (only_lits_cost < static_cost) {
 			/* Using only literals ended up being best! */
@@ -3815,6 +3819,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		deflate_find_min_cost_path(c, block_length, cache_ptr);
 		deflate_set_costs_from_codes(c, &c->codes.lens);
 	}
+out:
 	deflate_flush_block(c, os, block_begin, block_length, seq,
 			    is_final_block);
 }
