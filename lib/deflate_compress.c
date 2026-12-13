@@ -95,17 +95,78 @@
 /*
  * For deflate_compress_fastest(): This is the soft maximum block length.
  * deflate_compress_fastest() doesn't use the regular block splitting algorithm;
- * it only ends blocks when they reach FAST_SOFT_MAX_BLOCK_LENGTH bytes or
- * FAST_SEQ_STORE_LENGTH matches.  Therefore, this value should be lower than
- * the regular SOFT_MAX_BLOCK_LENGTH.
+ * it only ends blocks when they reach FAST_SOFT_MAX_BLOCK_LENGTH bytes.
+ * Therefore, this value should be lower than the regular SOFT_MAX_BLOCK_LENGTH.
  */
 #define FAST_SOFT_MAX_BLOCK_LENGTH	65535
 
+/* For deflate_compress_fastest(): log2 of the number of hash table buckets */
+#define FAST_HASH_ORDER		14
+
 /*
- * For deflate_compress_fastest(): this is the length of the sequence store.
- * This is like SEQ_STORE_LENGTH, but this should be a lower value.
+ * For deflate_compress_fastest(): inputs of up to FAST_COPY_MAX bytes are
+ * compressed from a copy in a buffer of FAST_COPY_BUF bytes, so that the hash
+ * table rarely needs a reset (see deflate_fastest_begin()).  For larger inputs,
+ * the copy costs more than the reset, and a larger buffer would take more of
+ * the L1 cache from the table.
  */
-#define FAST_SEQ_STORE_LENGTH	8192
+#define FAST_COPY_MAX		1024
+#define FAST_COPY_BUF		8192
+
+/*
+ * For deflate_compress_fastest(): an input of at most FAST_SMALL_MAX bytes is
+ * compressed one position at a time, also with 3-byte matches from a table of
+ * 2^FAST_HASH3_ORDER buckets, and a match shorter than FAST_LAZY_LEN is
+ * compared with the next position's.  See deflate_fastest_bounded().
+ */
+#define FAST_SMALL_MAX		128
+#define FAST_HASH3_ORDER	11
+#define FAST_LAZY_LEN		8
+
+/*
+ * For deflate_compress_fastest(): after FAST_SKIP_AFTER bytes without a match,
+ * only 2 of every FAST_SKIP_LEN + 2 positions are tried until the next match.
+ * FAST_RUNS_END marks the end of the list of skipped runs of literals.
+ */
+#define FAST_SKIP_AFTER		2048
+#define FAST_SKIP_LEN		128
+#define FAST_RUNS_END		0xFFFFFFFF
+
+/*
+ * deflate_compress_fastest() records a block as 32-bit little-endian tokens.
+ * Each token holds two indices into the codeword table in c->o.tok, and the
+ * extra bits of a match's offset:
+ *   bits 0-9:   a literal, TOK_LEN_BASE + match length, TOK_EOB, or TOK_NONE
+ *   bits 10-22: the extra offset bits
+ *   bits 23-31: a literal, TOK_OFF_BASE + offset slot, or TOK_NONE
+ * So the same branch-free code outputs two literals, one literal, or a match.
+ * TOK_ONE() makes the token of a single item.
+ */
+#define TOK_EOB		DEFLATE_END_OF_BLOCK
+#define TOK_OFF_BASE	(TOK_EOB + 1)
+#define TOK_NONE	(TOK_OFF_BASE + DEFLATE_NUM_OFFSET_SYMS)
+#define TOK_LEN_BASE	(TOK_NONE + 1 - DEFLATE_MIN_MATCH_LEN)
+#define TOK_TABLE_SIZE	(TOK_LEN_BASE + DEFLATE_MAX_MATCH_LEN + 1)
+#define TOK_X_SHIFT	10
+#define TOK_B_SHIFT	23
+#define TOK_ONE(item)	((item) | ((u32)TOK_NONE << TOK_B_SHIFT))
+
+/*
+ * For deflate_write_tokens_avx2(): it looks up the entries of each group of 8
+ * tokens TOK_AHEAD groups before outputting it, and stores them in one of
+ * TOK_AREAS sets of 16 words, used in turn.  TOK_AREAS is a power of 2 greater
+ * than TOK_AHEAD.  The TOK_SCRATCH words before the table hold those sets and
+ * 24 more.  A block's tokens are followed by TOK_PAD more: the end-of-block
+ * token and 7 empty ones.
+ */
+#define TOK_AHEAD	2
+#define TOK_AREAS	4
+#define TOK_SCRATCH	(16 * TOK_AREAS + 24)
+#define TOK_PAD		8
+
+/* The most tokens a block can need: one per 2 bytes, plus slack */
+#define FAST_TOKENS_MAX	((FAST_SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH + \
+			  DEFLATE_MAX_MATCH_LEN) / 2 + 512)
 
 /*
  * These are the maximum codeword lengths, in bits, the compressor will use for
@@ -244,7 +305,6 @@
 /* Include the needed matchfinders. */
 #define MATCHFINDER_WINDOW_ORDER	DEFLATE_WINDOW_ORDER
 #include "hc_matchfinder.h"
-#include "ht_matchfinder.h"
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 #  include "bt_matchfinder.h"
 /*
@@ -279,8 +339,6 @@ check_buildtime_parameters(void)
 	STATIC_ASSERT(SOFT_MAX_BLOCK_LENGTH >= MIN_BLOCK_LENGTH);
 	STATIC_ASSERT(FAST_SOFT_MAX_BLOCK_LENGTH >= MIN_BLOCK_LENGTH);
 	STATIC_ASSERT(SEQ_STORE_LENGTH * DEFLATE_MIN_MATCH_LEN >=
-		      MIN_BLOCK_LENGTH);
-	STATIC_ASSERT(FAST_SEQ_STORE_LENGTH * HT_MATCHFINDER_MIN_MATCH_LEN >=
 		      MIN_BLOCK_LENGTH);
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 	STATIC_ASSERT(MIN_BLOCK_LENGTH * MAX_MATCHES_PER_POS <=
@@ -317,8 +375,6 @@ check_buildtime_parameters(void)
 	/* Verify that the sequence stores aren't uselessly large. */
 	STATIC_ASSERT(SEQ_STORE_LENGTH * DEFLATE_MIN_MATCH_LEN <=
 		      SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH);
-	STATIC_ASSERT(FAST_SEQ_STORE_LENGTH * HT_MATCHFINDER_MIN_MATCH_LEN <=
-		      FAST_SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH);
 
 	/* Verify that the maximum codeword lengths are valid. */
 	STATIC_ASSERT(
@@ -440,6 +496,16 @@ struct deflate_lens {
 struct deflate_codes {
 	struct deflate_codewords codewords;
 	struct deflate_lens lens;
+
+	/* For deflate_make_huffman_codewords() */
+	unsigned litlen_len_counts[DEFLATE_MAX_CODEWORD_LEN + 1];
+	unsigned offset_len_counts[DEFLATE_MAX_CODEWORD_LEN + 1];
+	unsigned num_used_litlen_syms;
+	unsigned num_used_offset_syms;
+
+	/* The symbols with nonzero frequency, in increasing order */
+	u16 used_litlen_syms[DEFLATE_NUM_LITLEN_SYMS];
+	u16 used_offset_syms[DEFLATE_NUM_OFFSET_SYMS];
 };
 
 /* Symbol frequency counters for the DEFLATE Huffman codes */
@@ -558,6 +624,17 @@ struct libdeflate_compressor {
 	/* The static Huffman codes defined by the DEFLATE format */
 	struct deflate_codes static_codes;
 
+	/* The current block's tokens, or tok_end == NULL if it has none */
+	u8 *tok_begin, *tok_end;
+	/*
+	 * For deflate_write_tokens_avx2(): whether the CPU supports it, whether
+	 * to gather, and whether to use it for the block being flushed.  The
+	 * last is a field because deflate_flush_block() has no spare register.
+	 */
+	bool tok_avx2, tok_gather, tok_vector;
+	/* Whether no dynamic codes were built for the block being flushed */
+	bool no_dynamic;
+
 	/* Temporary space for block flushing */
 	union {
 		/* Information about the precode */
@@ -575,11 +652,13 @@ struct libdeflate_compressor {
 		/*
 		 * The "full" length codewords.  Used only after the information
 		 * in 'precode' is no longer needed.
+		 * The array also holds the literal and offset codewords that
+		 * tokens use.  An entry is a codeword (bits 0-23) and its bit
+		 * count (bits 24-31).  An offset slot's bit count includes the
+		 * extra bits, whose shift is in bits 16-23.  The scratch words
+		 * of deflate_write_tokens_avx2() come first.
 		 */
-		struct {
-			u32 codewords[DEFLATE_MAX_MATCH_LEN + 1];
-			u8 lens[DEFLATE_MAX_MATCH_LEN + 1];
-		} length;
+		u32 tok[TOK_SCRATCH + TOK_TABLE_SIZE];
 	} o;
 
 	union {
@@ -598,12 +677,34 @@ struct libdeflate_compressor {
 
 		/* Data for fastest parsing */
 		struct {
-			/* Hash table matchfinder */
-			struct ht_matchfinder ht_mf;
+			/* Hash table: low 16 bits of positions' addresses */
+			u16 hash_tab[1 << FAST_HASH_ORDER];
+			/* The same for 3-byte sequences, for small inputs */
+			u16 hash3_tab[1 << FAST_HASH3_ORDER];
 
 			/* Matches and literals chosen for the current block */
-			struct deflate_sequence sequences[
-						FAST_SEQ_STORE_LENGTH + 1];
+			u8 tokens[4 * (FAST_TOKENS_MAX + TOK_PAD)];
+
+			/*
+			 * The list of skipped runs of literals in 'tokens': the
+			 * first run's offset, or FAST_RUNS_END; and where to
+			 * store the next run's offset, or NULL if there is no
+			 * run yet.  These come after 'tokens', which must stay
+			 * 32-byte aligned.
+			 */
+			u32 runs_head;
+			u8 *runs_link;
+
+			/*
+			 * Where the next copy goes, and the copies.  When a
+			 * copy doesn't fit, it goes at the start, and the hash
+			 * tables are reset.  See deflate_fastest_begin().
+			 */
+			u32 copy_pos;
+			u8 copy_buf[FAST_COPY_BUF];
+
+			/* Small inputs: the litlen symbols used, as bits */
+			u64 used_map[(DEFLATE_NUM_LITLEN_SYMS + 63) / 64];
 
 		} f; /* (f)astest */
 
@@ -850,64 +951,20 @@ do {									\
 } while (0)
 
 /*
- * Given the binary tree node A[subtree_idx] whose children already satisfy the
- * maxheap property, swap the node with its greater child until it is greater
- * than or equal to both of its children, so that the maxheap property is
- * satisfied in the subtree rooted at A[subtree_idx].  'A' uses 1-based indices.
- */
-static void
-heapify_subtree(u32 A[], unsigned length, unsigned subtree_idx)
-{
-	unsigned parent_idx;
-	unsigned child_idx;
-	u32 v;
-
-	v = A[subtree_idx];
-	parent_idx = subtree_idx;
-	while ((child_idx = parent_idx * 2) <= length) {
-		if (child_idx < length && A[child_idx + 1] > A[child_idx])
-			child_idx++;
-		if (v >= A[child_idx])
-			break;
-		A[parent_idx] = A[child_idx];
-		parent_idx = child_idx;
-	}
-	A[parent_idx] = v;
-}
-
-/*
- * Rearrange the array 'A' so that it satisfies the maxheap property.
- * 'A' uses 1-based indices, so the children of A[i] are A[i*2] and A[i*2 + 1].
- */
-static void
-heapify_array(u32 A[], unsigned length)
-{
-	unsigned subtree_idx;
-
-	for (subtree_idx = length / 2; subtree_idx >= 1; subtree_idx--)
-		heapify_subtree(A, length, subtree_idx);
-}
-
-/*
  * Sort the array 'A', which contains 'length' unsigned 32-bit integers.
- *
- * Note: name this function heap_sort() instead of heapsort() to avoid colliding
- * with heapsort() from stdlib.h on BSD-derived systems.
+ * Insertion sort is fast for the few entries that sort_symbols() leaves to it.
  */
 static void
-heap_sort(u32 A[], unsigned length)
+insertion_sort(u32 A[], unsigned length)
 {
-	A--; /* Use 1-based indices  */
+	unsigned i, j;
 
-	heapify_array(A, length);
+	for (i = 1; i < length; i++) {
+		const u32 v = A[i];
 
-	while (length >= 2) {
-		u32 tmp = A[length];
-
-		A[length] = A[1];
-		A[1] = tmp;
-		length--;
-		heapify_subtree(A, length, 1);
+		for (j = i; j > 0 && A[j - 1] > v; j--)
+			A[j] = A[j - 1];
+		A[j] = v;
 	}
 }
 
@@ -933,73 +990,95 @@ heap_sort(u32 A[], unsigned length)
  *
  * @lens[num_syms]
  *	An array that eventually will hold the length of each codeword.  This
- *	function only fills in the codeword lengths for symbols that have zero
- *	frequency, which are not well defined per se but will be set to 0.
+ *	function sets all the codeword lengths to 0.
  *
  * @symout[num_syms]
  *	The output array, described above.
+ *
+ * @used[num_syms]
+ *	The symbols that have nonzero frequency are listed here, in increasing
+ *	order.
  *
  * Returns the number of entries in 'symout' that were filled.  This is the
  * number of symbols that have nonzero frequency.
  */
 static unsigned
-sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[])
+sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[],
+	     u16 used[])
 {
 	unsigned sym;
 	unsigned i;
 	unsigned num_used_syms;
 	unsigned num_counters;
-	unsigned counters[GET_NUM_COUNTERS(DEFLATE_MAX_NUM_SYMS)];
+	unsigned last_count;
+	unsigned offset;
+	u16 counters[GET_NUM_COUNTERS(DEFLATE_MAX_NUM_SYMS)];
 
 	/*
-	 * We use heapsort, but with an added optimization.  Since often most
+	 * We use insertion sort, with an added optimization.  Since often most
 	 * symbol frequencies are low, we first do a count sort using a limited
 	 * number of counters.  High frequencies are counted in the last
-	 * counter, and only they will be sorted with heapsort.
+	 * counter, and only they will be sorted with insertion sort.
 	 *
 	 * Note: with more symbols, it is generally beneficial to have more
-	 * counters.  About 1 counter per symbol seems fastest.
+	 * counters.  About 1 counter per symbol seems fastest.  The counters
+	 * are u16 to save stack space; they never exceed DEFLATE_MAX_NUM_SYMS.
 	 */
 
 	num_counters = GET_NUM_COUNTERS(num_syms);
 
 	memset(counters, 0, num_counters * sizeof(counters[0]));
 
-	/* Count the frequencies. */
-	for (sym = 0; sym < num_syms; sym++)
-		counters[MIN(freqs[sym], num_counters - 1)]++;
-
 	/*
-	 * Make the counters cumulative, ignoring the zero-th, which counted
-	 * symbols with zero frequency.  As a side effect, this calculates the
-	 * number of symbols with nonzero frequency.
+	 * List the used symbols, which also counts them.  Whether a symbol is
+	 * used is hard to predict, so store every symbol and advance past only
+	 * the used ones.  The later loops go through only this list, because a
+	 * small block uses few of the symbols.
 	 */
 	num_used_syms = 0;
-	for (i = 1; i < num_counters; i++) {
-		unsigned count = counters[i];
-
-		counters[i] = num_used_syms;
-		num_used_syms += count;
+	for (sym = 0; sym < num_syms; sym++) {
+		used[num_used_syms] = sym;
+		num_used_syms += (freqs[sym] != 0);
 	}
 
 	/*
-	 * Sort nonzero-frequency symbols using the counters.  At the same time,
-	 * set the codeword lengths of zero-frequency symbols to 0.
+	 * Count the frequencies of the used symbols.  In a small block,
+	 * counting all the symbols would mostly increment the zero-th counter,
+	 * each time waiting for the previous increment.
 	 */
-	for (sym = 0; sym < num_syms; sym++) {
-		u32 freq = freqs[sym];
+	for (i = 0; i < num_used_syms; i++)
+		counters[MIN(freqs[used[i]], num_counters - 1)]++;
+	last_count = counters[num_counters - 1];
 
-		if (freq != 0) {
-			symout[counters[MIN(freq, num_counters - 1)]++] =
-				sym | (freq << NUM_SYMBOL_BITS);
-		} else {
-			lens[sym] = 0;
-		}
+	/*
+	 * Make the counters cumulative, ignoring the zero-th, up to the last
+	 * nonempty one; the later ones aren't used.  With the low frequencies
+	 * of small blocks, that is long before the end.
+	 */
+	offset = 0;
+	i = 1;
+	do {
+		unsigned count = counters[i];
+
+		counters[i] = offset;
+		offset += count;
+		i++;
+	} while (offset < num_used_syms);
+
+	memset(lens, 0, num_syms);
+
+	/* Sort the used symbols using the counters. */
+	for (i = 0; i < num_used_syms; i++) {
+		u32 freq;
+
+		sym = used[i];
+		freq = freqs[sym];
+		symout[counters[MIN(freq, num_counters - 1)]++] =
+			sym | (freq << NUM_SYMBOL_BITS);
 	}
 
 	/* Sort the symbols counted in the last counter. */
-	heap_sort(symout + counters[num_counters - 2],
-		  counters[num_counters - 1] - counters[num_counters - 2]);
+	insertion_sort(symout + num_used_syms - last_count, last_count);
 
 	return num_used_syms;
 }
@@ -1011,12 +1090,12 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[])
  *	(a) takes advantage of the frequencies being already sorted;
  *	(b) only generates non-leaf nodes, since the non-leaf nodes of a Huffman
  *	    tree are sufficient to generate a canonical code;
- *	(c) Only stores parent pointers, not child pointers;
- *	(d) Produces the nodes in the same memory used for input frequency
- *	    information.
+ *	(c) stores, instead of child or parent pointers, only the number of
+ *	    non-leaf nodes that had a parent when each non-leaf node was
+ *	    created, from which compute_length_counts() derives the depths.
  *
- * Array 'A', which contains 'sym_count' entries, is used for both input and
- * output.  For this function, 'sym_count' must be at least 2.
+ * Array 'A', which contains 'sym_count' entries, is the input.  For this
+ * function, 'sym_count' must be at least 2.
  *
  * For input, the array must contain the frequencies of the symbols, sorted in
  * increasing order.  Specifically, each entry must contain a frequency left
@@ -1026,17 +1105,15 @@ sort_symbols(unsigned num_syms, const u32 freqs[], u8 lens[], u32 symout[])
  * is concerned with frequencies only and keeps the symbols as-is.
  *
  * For output, this function will produce the non-leaf nodes of the Huffman
- * tree.  These nodes will be stored in the first (sym_count - 1) entries of the
- * array.  Entry A[sym_count - 2] will represent the root node.  Each other node
- * will contain the zero-based index of its parent node in 'A', left shifted by
- * NUM_SYMBOL_BITS bits.  The low NUM_SYMBOL_BITS bits of each entry in A will
- * be kept as-is.  Again, note that although these low bits will, in fact,
- * contain a symbol value, this symbol will have *no relationship* with the
- * Huffman tree node that happens to occupy the same slot.  This is because this
- * implementation only generates the non-leaf nodes of the tree.
+ * tree in 'nodes', which must have room for 'sym_count' entries, in the order
+ * they are created, so nodes[sym_count - 2] is the root.  Each node contains
+ * its frequency left shifted by NUM_SYMBOL_BITS bits and, in the low bits, its
+ * count: the number of nodes that had a parent when it was created.  Nodes get
+ * parents in the order they are created, so those are the nodes with lower
+ * indices than the count.
  */
 static void
-build_tree(u32 A[], unsigned sym_count)
+build_tree(const u32 A[], unsigned sym_count, u32 nodes[])
 {
 	const unsigned last_idx = sym_count - 1;
 
@@ -1049,43 +1126,46 @@ build_tree(u32 A[], unsigned sym_count)
 	 */
 	unsigned b = 0;
 
-	/* Index of the next spot for a non-leaf (will overwrite a leaf) */
+	/* Index of the next spot for a non-leaf */
 	unsigned e = 0;
+
+	/*
+	 * Entries of non-leaves not yet created compare higher than any
+	 * frequency, so the code below needs no bounds checks for them.
+	 */
+	memset(nodes, 0xFF, sym_count * sizeof(nodes[0]));
 
 	do {
 		u32 new_freq;
 
 		/*
 		 * Select the next two lowest frequency nodes among the leaves
-		 * A[i] and non-leaves A[b], and create a new node A[e] to be
-		 * their parent.  Set the new node's frequency to the sum of the
-		 * frequencies of its two children.
+		 * A[i] and non-leaves nodes[b], and create a new node nodes[e]
+		 * to be their parent.  Set the new node's frequency to the sum
+		 * of the frequencies of its two children.  A non-leaf's count
+		 * bits don't change how it compares with a leaf: a leaf still
+		 * wins a tie.
 		 *
 		 * Usually the next two lowest frequency nodes are of the same
 		 * type (leaf or non-leaf), so check those cases first.
 		 */
-		if (i + 1 <= last_idx &&
-		    (b == e || (A[i + 1] & FREQ_MASK) <= (A[b] & FREQ_MASK))) {
+		if (i + 1 <= last_idx && (A[i + 1] & FREQ_MASK) <= nodes[b]) {
 			/* Two leaves */
 			new_freq = (A[i] & FREQ_MASK) + (A[i + 1] & FREQ_MASK);
 			i += 2;
-		} else if (b + 2 <= e &&
-			   (i > last_idx ||
-			    (A[b + 1] & FREQ_MASK) < (A[i] & FREQ_MASK))) {
+		} else if (i > last_idx ||
+			   nodes[b + 1] < (A[i] & FREQ_MASK)) {
 			/* Two non-leaves */
-			new_freq = (A[b] & FREQ_MASK) + (A[b + 1] & FREQ_MASK);
-			A[b] = (e << NUM_SYMBOL_BITS) | (A[b] & SYMBOL_MASK);
-			A[b + 1] = (e << NUM_SYMBOL_BITS) |
-				   (A[b + 1] & SYMBOL_MASK);
+			new_freq = (nodes[b] & FREQ_MASK) +
+				   (nodes[b + 1] & FREQ_MASK);
 			b += 2;
 		} else {
 			/* One leaf and one non-leaf */
-			new_freq = (A[i] & FREQ_MASK) + (A[b] & FREQ_MASK);
-			A[b] = (e << NUM_SYMBOL_BITS) | (A[b] & SYMBOL_MASK);
+			new_freq = (A[i] & FREQ_MASK) + (nodes[b] & FREQ_MASK);
 			i++;
 			b++;
 		}
-		A[e] = new_freq | (A[e] & SYMBOL_MASK);
+		nodes[e] = new_freq | b;
 		/*
 		 * A binary tree with 'n' leaves has 'n - 1' non-leaves, so the
 		 * tree is complete once we've created 'n - 1' non-leaves.
@@ -1098,18 +1178,14 @@ build_tree(u32 A[], unsigned sym_count)
  * the number of codewords that should be assigned each possible length, taking
  * into account the length-limited constraint.
  *
- * @A
- *	The array produced by build_tree(), containing parent index information
- *	for the non-leaf nodes of the Huffman tree.  Each entry in this array is
- *	a node; a node's parent always has a greater index than that node
- *	itself.  This function will overwrite the parent index information in
- *	this array, so essentially it will destroy the tree.  However, the data
- *	in the low NUM_SYMBOL_BITS of each entry will be preserved.
+ * @nodes
+ *	The array produced by build_tree(), with the count of each non-leaf
+ *	node of the Huffman tree in the low NUM_SYMBOL_BITS bits of its entry.
+ *	A node's parent always has a greater index than that node itself.
  *
  * @root_idx
- *	The 0-based index of the root node in 'A', and consequently one less
- *	than the number of tree node entries in 'A'.  (Or, really 2 less than
- *	the actual length of 'A'.)
+ *	The 0-based index of the root node in 'nodes', and consequently one
+ *	less than the number of tree node entries in 'nodes'.
  *
  * @len_counts
  *	An array of length ('max_codeword_len' + 1) in which the number of
@@ -1119,9 +1195,12 @@ build_tree(u32 A[], unsigned sym_count)
  *	The maximum permissible codeword length.
  */
 static void
-compute_length_counts(u32 A[], unsigned root_idx, unsigned len_counts[],
-		      unsigned max_codeword_len)
+compute_length_counts(const u32 nodes[], unsigned root_idx,
+		      unsigned len_counts[], unsigned max_codeword_len)
 {
+	unsigned first_node[DEFLATE_MAX_CODEWORD_LEN] = { 0 };
+	unsigned num_parents;
+	unsigned depth;
 	unsigned len;
 	int node;
 
@@ -1130,8 +1209,7 @@ compute_length_counts(u32 A[], unsigned root_idx, unsigned len_counts[],
 	 *
 	 * (1) We can traverse the non-leaf nodes of the tree, always visiting a
 	 *     parent before its children, by simply iterating through the array
-	 *     in reverse order.  Consequently, we can compute the depth of each
-	 *     node in one pass, overwriting the parent indices with depths.
+	 *     in reverse order.
 	 *
 	 * (2) We can initially assume that in the real Huffman tree, both
 	 *     children of the root are leaves.  This corresponds to two
@@ -1145,45 +1223,55 @@ compute_length_counts(u32 A[], unsigned root_idx, unsigned len_counts[],
 	 * (3) We can handle the length-limited constraint fairly easily by
 	 *     simply using the largest length available when a depth exceeds
 	 *     max_codeword_len.
+	 *
+	 * (4) build_tree() parents the non-leaf nodes in the order it creates
+	 *     them, so a node's parent never has a lower index than the parent
+	 *     of a lower-indexed node.  Therefore the depths are nondecreasing
+	 *     in the traversal order, and the nodes at each depth have
+	 *     consecutive indices.  When the highest node at a depth was
+	 *     created, exactly the deeper nodes had parents, so its count is
+	 *     the lowest index at that depth ('first_node').  The number of
+	 *     nodes at each depth less than max_codeword_len follows, without
+	 *     storing depths or incrementing counters in memory, which would
+	 *     be slow because successive nodes often have the same depth.
 	 */
 
-	for (len = 0; len <= max_codeword_len; len++)
-		len_counts[len] = 0;
-	len_counts[1] = 2;
+	first_node[0] = root_idx;
+	for (depth = 1; depth < max_codeword_len; depth++)
+		first_node[depth] = first_node[depth - 1] == 0 ? 0 :
+			nodes[first_node[depth - 1] - 1] & SYMBOL_MASK;
+	node = (int)first_node[max_codeword_len - 1] - 1;
 
-	/* Set the root node's depth to 0. */
-	A[root_idx] &= SYMBOL_MASK;
+	/*
+	 * For 1 <= len < max_codeword_len, the non-leaf nodes at depth 'len'
+	 * are first_node[len] through first_node[len - 1] - 1.  (If there are
+	 * none, the traversal ended at node 0 at a lower depth, and both are
+	 * 0.)  Each non-leaf node at depth len - 1 has 2 children at depth
+	 * 'len', and those that aren't non-leaf nodes are leaves: codewords of
+	 * length 'len'.
+	 */
+	len_counts[0] = 0;
+	num_parents = 1; /* the root */
+	for (len = 1; len < max_codeword_len; len++) {
+		unsigned num_nonleaves = first_node[len - 1] - first_node[len];
 
-	for (node = root_idx - 1; node >= 0; node--) {
+		len_counts[len] = 2 * num_parents - num_nonleaves;
+		num_parents = num_nonleaves;
+	}
+	len_counts[max_codeword_len] = 2 * num_parents;
 
-		/* Calculate the depth of this node. */
+	/*
+	 * The remaining nodes are at depth >= max_codeword_len.  Decrease their
+	 * lengths to meet the length-limited constraint.  This is not the
+	 * optimal method for generating length-limited Huffman codes!  But it
+	 * should be good enough.
+	 */
+	for (; node >= 0; node--) {
+		depth = max_codeword_len;
+		do {
+			depth--;
+		} while (len_counts[depth] == 0);
 
-		unsigned parent = A[node] >> NUM_SYMBOL_BITS;
-		unsigned parent_depth = A[parent] >> NUM_SYMBOL_BITS;
-		unsigned depth = parent_depth + 1;
-
-		/*
-		 * Set the depth of this node so that it is available when its
-		 * children (if any) are processed.
-		 */
-		A[node] = (A[node] & SYMBOL_MASK) | (depth << NUM_SYMBOL_BITS);
-
-		/*
-		 * If needed, decrease the length to meet the length-limited
-		 * constraint.  This is not the optimal method for generating
-		 * length-limited Huffman codes!  But it should be good enough.
-		 */
-		if (depth >= max_codeword_len) {
-			depth = max_codeword_len;
-			do {
-				depth--;
-			} while (len_counts[depth] == 0);
-		}
-
-		/*
-		 * Account for the fact that we have a non-leaf node at the
-		 * current depth.
-		 */
 		len_counts[depth]--;
 		len_counts[depth + 1] += 2;
 	}
@@ -1251,15 +1339,13 @@ static forceinline u32 reverse_codeword(u32 codeword, u8 len)
 #endif /* !rbit32 */
 
 /*
- * Generate the codewords for a canonical Huffman code.
+ * Assign the codeword lengths to the symbols.
  *
  * @A
- *	The output array for codewords.  In addition, initially this
- *	array must contain the symbols, sorted primarily by frequency and
- *	secondarily by symbol value, in the low NUM_SYMBOL_BITS bits of
- *	each entry.
+ *	The symbols, sorted primarily by frequency and secondarily by symbol
+ *	value, in the low NUM_SYMBOL_BITS bits of each entry.
  *
- * @len
+ * @lens
  *	Output array for codeword lengths.
  *
  * @len_counts
@@ -1268,19 +1354,13 @@ static forceinline u32 reverse_codeword(u32 codeword, u8 len)
  *
  * @max_codeword_len
  *	Maximum length, in bits, of each codeword.
- *
- * @num_syms
- *	Number of symbols in the alphabet, including symbols with zero
- *	frequency.  This is the length of the 'A' and 'len' arrays.
  */
 static void
-gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
-	      unsigned max_codeword_len, unsigned num_syms)
+gen_lens(const u32 A[], u8 lens[], const unsigned len_counts[],
+	 unsigned max_codeword_len)
 {
-	u32 next_codewords[DEFLATE_MAX_CODEWORD_LEN + 1];
 	unsigned i;
 	unsigned len;
-	unsigned sym;
 
 	/*
 	 * Given the number of codewords that will have each length, assign
@@ -1294,6 +1374,38 @@ gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
 		while (count--)
 			lens[A[i++] & SYMBOL_MASK] = len;
 	}
+}
+
+/*
+ * Generate the codewords for a canonical Huffman code.
+ *
+ * @A
+ *	The output array for codewords.
+ *
+ * @lens
+ *	The codeword lengths.
+ *
+ * @len_counts
+ *	An array that provides the number of codewords that have each
+ *	possible length <= max_codeword_len.
+ *
+ * @max_codeword_len
+ *	Maximum length, in bits, of each codeword.
+ *
+ * @used
+ *	The symbols with nonzero frequency.  Only they get codewords.
+ *
+ * @num_used_syms
+ *	The number of symbols with nonzero frequency.
+ */
+static void
+gen_codewords(u32 A[], const u8 lens[], const unsigned len_counts[],
+	      unsigned max_codeword_len, const u16 used[],
+	      unsigned num_used_syms)
+{
+	u32 next_codewords[DEFLATE_MAX_CODEWORD_LEN + 1];
+	unsigned i;
+	unsigned len;
 
 	/*
 	 * Generate the codewords themselves.  We initialize the
@@ -1307,20 +1419,23 @@ gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
 		next_codewords[len] =
 			(next_codewords[len - 1] + len_counts[len - 1]) << 1;
 
-	for (sym = 0; sym < num_syms; sym++) {
+	for (i = 0; i < num_used_syms; i++) {
+		unsigned sym = used[i];
+
+		len = lens[sym];
 		/* DEFLATE requires bit-reversed codewords. */
-		A[sym] = reverse_codeword(next_codewords[lens[sym]]++,
-					  lens[sym]);
+		A[sym] = reverse_codeword(next_codewords[len]++, len);
 	}
 }
 
 /*
  * ---------------------------------------------------------------------
- *			deflate_make_huffman_code()
+ *			deflate_make_huffman_lens()
  * ---------------------------------------------------------------------
  *
- * Given an alphabet and the frequency of each symbol in it, construct a
- * length-limited canonical Huffman code.
+ * Given an alphabet and the frequency of each symbol in it, compute the
+ * codeword lengths of a length-limited canonical Huffman code.  If the
+ * codewords are needed, deflate_gen_huffman_codewords() then generates them.
  *
  * @num_syms
  *	The number of symbols in the alphabet.  The symbols are the integers in
@@ -1343,9 +1458,23 @@ gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
  *	be assigned.
  *
  * @codewords
- *	An array of @num_syms entries in which this function will return the
- *	codeword for each symbol, right-justified and padded on the left with
- *	zeroes.  Codewords for symbols with 0 frequency will be undefined.
+ *	An array of @num_syms entries in which deflate_gen_huffman_codewords()
+ *	will return the codeword for each symbol, right-justified and padded
+ *	on the left with zeroes.  Codewords for symbols with 0 frequency will
+ *	be undefined.  This function uses it as temporary space.
+ *
+ * @len_counts
+ *	An array of (@max_codeword_len + 1) entries in which the number of
+ *	codewords of each length will be returned, for
+ *	deflate_gen_huffman_codewords().
+ *
+ * @used
+ *	An array of @num_syms entries in which the symbols with nonzero
+ *	frequency will be listed, in increasing order.
+ *
+ * Returns the number of symbols with nonzero frequency, for
+ * deflate_gen_huffman_codewords(), or 0 if the codewords have already been
+ * generated.
  *
  * ---------------------------------------------------------------------
  *
@@ -1390,14 +1519,14 @@ gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
  * depth (codeword length).  And this information can, in fact, be quickly
  * generated from the tree of non-leaves only.
  *
- * Furthermore, we can build this stripped-down Huffman tree directly in the
- * array in which the codewords are to be generated, provided that these array
- * slots are large enough to hold a symbol and frequency value.
+ * Furthermore, we can sort the symbols directly in the array in which the
+ * codewords are to be generated, provided that these array slots are large
+ * enough to hold a symbol and frequency value.
  *
  * Still furthermore, we don't even need to maintain explicit child pointers.
- * We only need the parent pointers, and even those can be overwritten in-place
- * with depth information as part of the process of extracting codeword lengths
- * from the tree.  So in summary, we do NOT need a big structure like:
+ * Nor do we need parent pointers: non-leaves get parents in the order they
+ * are created, so it's enough to record, for each one, how many had a parent
+ * when it was created.  So in summary, we do NOT need a big structure like:
  *
  *	struct huffman_tree_node {
  *		unsigned int symbol;
@@ -1414,11 +1543,13 @@ gen_codewords(u32 A[], u8 lens[], const unsigned len_counts[],
  * Many of these optimizations are based on the implementation in 7-Zip (source
  * file: C/HuffEnc.c), which was placed in the public domain by Igor Pavlov.
  */
-static void
-deflate_make_huffman_code(unsigned num_syms, unsigned max_codeword_len,
-			  const u32 freqs[], u8 lens[], u32 codewords[])
+static unsigned
+deflate_make_huffman_lens(unsigned num_syms, unsigned max_codeword_len,
+			  const u32 freqs[], u8 lens[], u32 codewords[],
+			  unsigned len_counts[], u16 used[])
 {
 	u32 *A = codewords;
+	u32 nodes[DEFLATE_MAX_NUM_SYMS];
 	unsigned num_used_syms;
 
 	STATIC_ASSERT(DEFLATE_MAX_NUM_SYMS <= 1 << NUM_SYMBOL_BITS);
@@ -1430,7 +1561,7 @@ deflate_make_huffman_code(unsigned num_syms, unsigned max_codeword_len,
 	 * this purpose ('A') shares storage with the space in which we will
 	 * eventually return the codewords.
 	 */
-	num_used_syms = sort_symbols(num_syms, freqs, lens, A);
+	num_used_syms = sort_symbols(num_syms, freqs, lens, A, used);
 	/*
 	 * 'num_used_syms' is the number of symbols with nonzero frequency.
 	 * This may be less than @num_syms.  'num_used_syms' is also the number
@@ -1473,25 +1604,56 @@ deflate_make_huffman_code(unsigned num_syms, unsigned max_codeword_len,
 		lens[0] = 1;
 		codewords[nonzero_idx] = 1;
 		lens[nonzero_idx] = 1;
-		return;
+		return 0;
 	}
 
 	/*
-	 * Build a stripped-down version of the Huffman tree, sharing the array
-	 * 'A' with the symbol values.  Then extract length counts from the tree
-	 * and use them to generate the final codewords.
+	 * Build a stripped-down version of the Huffman tree.  Then extract
+	 * length counts from the tree and use them to assign the codeword
+	 * lengths.
 	 */
+	build_tree(A, num_used_syms, nodes);
+	compute_length_counts(nodes, num_used_syms - 2, len_counts,
+			      max_codeword_len);
+	gen_lens(A, lens, len_counts, max_codeword_len);
+	return num_used_syms;
+}
 
-	build_tree(A, num_used_syms);
+/*
+ * Generate the codewords of a Huffman code whose lengths
+ * deflate_make_huffman_lens() computed.  @len_counts and @used are as it set
+ * them, and @num_used_syms is what it returned.
+ */
+static void
+deflate_gen_huffman_codewords(unsigned max_codeword_len,
+			      const u8 lens[], u32 codewords[],
+			      const unsigned len_counts[], const u16 used[],
+			      unsigned num_used_syms)
+{
+	if (num_used_syms != 0)
+		gen_codewords(codewords, lens, len_counts, max_codeword_len,
+			      used, num_used_syms);
+}
 
-	{
-		unsigned len_counts[DEFLATE_MAX_CODEWORD_LEN + 1];
+/*
+ * Build a Huffman code: compute the codeword lengths and the codewords.  The
+ * list of used symbols is on the stack and has room for the precode's symbols
+ * only, so @num_syms must not exceed DEFLATE_NUM_PRECODE_SYMS.
+ */
+static void
+deflate_make_huffman_code(unsigned num_syms, unsigned max_codeword_len,
+			  const u32 freqs[], u8 lens[], u32 codewords[])
+{
+	unsigned len_counts[DEFLATE_MAX_CODEWORD_LEN + 1];
+	u16 used[DEFLATE_NUM_PRECODE_SYMS];
+	unsigned num_used_syms;
 
-		compute_length_counts(A, num_used_syms - 2,
-				      len_counts, max_codeword_len);
-
-		gen_codewords(A, lens, len_counts, max_codeword_len, num_syms);
-	}
+	ASSERT(num_syms <= ARRAY_LEN(used));
+	num_used_syms = deflate_make_huffman_lens(num_syms, max_codeword_len,
+						  freqs, lens, codewords,
+						  len_counts, used);
+	deflate_gen_huffman_codewords(max_codeword_len, lens, codewords,
+				      len_counts, used, num_used_syms);
 }
 
 /*
@@ -1508,23 +1670,52 @@ deflate_reset_symbol_frequencies(struct libdeflate_compressor *c)
  * Build the literal/length and offset Huffman codes for a DEFLATE block.
  *
  * This takes as input the frequency tables for each alphabet and produces as
- * output a set of tables that map symbols to codewords and codeword lengths.
+ * output the codeword lengths.  deflate_make_huffman_codewords() then produces
+ * the codewords.
  */
 static void
 deflate_make_huffman_codes(const struct deflate_freqs *freqs,
 			   struct deflate_codes *codes)
 {
-	deflate_make_huffman_code(DEFLATE_NUM_LITLEN_SYMS,
-				  MAX_LITLEN_CODEWORD_LEN,
-				  freqs->litlen,
-				  codes->lens.litlen,
-				  codes->codewords.litlen);
+	codes->num_used_litlen_syms =
+		deflate_make_huffman_lens(DEFLATE_NUM_LITLEN_SYMS,
+					  MAX_LITLEN_CODEWORD_LEN,
+					  freqs->litlen,
+					  codes->lens.litlen,
+					  codes->codewords.litlen,
+					  codes->litlen_len_counts,
+					  codes->used_litlen_syms);
 
-	deflate_make_huffman_code(DEFLATE_NUM_OFFSET_SYMS,
-				  MAX_OFFSET_CODEWORD_LEN,
-				  freqs->offset,
-				  codes->lens.offset,
-				  codes->codewords.offset);
+	codes->num_used_offset_syms =
+		deflate_make_huffman_lens(DEFLATE_NUM_OFFSET_SYMS,
+					  MAX_OFFSET_CODEWORD_LEN,
+					  freqs->offset,
+					  codes->lens.offset,
+					  codes->codewords.offset,
+					  codes->offset_len_counts,
+					  codes->used_offset_syms);
+}
+
+/*
+ * Generate the codewords of the codes that deflate_make_huffman_codes() built.
+ * Only a block output with these codes needs them; costs need only the lengths.
+ */
+static void
+deflate_make_huffman_codewords(struct deflate_codes *codes)
+{
+	deflate_gen_huffman_codewords(MAX_LITLEN_CODEWORD_LEN,
+				      codes->lens.litlen,
+				      codes->codewords.litlen,
+				      codes->litlen_len_counts,
+				      codes->used_litlen_syms,
+				      codes->num_used_litlen_syms);
+
+	deflate_gen_huffman_codewords(MAX_OFFSET_CODEWORD_LEN,
+				      codes->lens.offset,
+				      codes->codewords.offset,
+				      codes->offset_len_counts,
+				      codes->used_offset_syms,
+				      codes->num_used_offset_syms);
 }
 
 /* Initialize c->static_codes. */
@@ -1546,6 +1737,7 @@ deflate_init_static_codes(struct libdeflate_compressor *c)
 		c->freqs.offset[i] = 1 << (5 - 5);
 
 	deflate_make_huffman_codes(&c->freqs, &c->static_codes);
+	deflate_make_huffman_codewords(&c->static_codes);
 }
 
 /* Return the offset slot for the given match offset, using the small map. */
@@ -1781,32 +1973,70 @@ deflate_precompute_huffman_header(struct libdeflate_compressor *c)
 	}
 }
 
+/* The codeword table that tokens index, and the fields of a token or entry */
+#define TOK_TABLE(c)		(&(c)->o.tok[TOK_SCRATCH])
+#define TOK_ENTRY(c, i)		((const u8 *)&TOK_TABLE(c)[i])
+#define LENGTH_ENTRY(c, l) ((const u8 *)(&TOK_TABLE(c)[TOK_LEN_BASE] + (l)))
+#define TOK_CODEWORD(e)		(get_unaligned_le32(e) & 0xFFFFFF)
+#define TOK_CODEWORD16(e)	get_unaligned_le16(e)
+#define TOK_XSHIFT(e)		((e)[2])
+#define TOK_NBITS(e)		((e)[3])
+#define TOK_EXTRA_BITS(t)	\
+	(((t) >> TOK_X_SHIFT) & ((1 << (TOK_B_SHIFT - TOK_X_SHIFT)) - 1))
+
+static forceinline void
+deflate_set_tok_entry(u32 *e, u32 codeword, unsigned nbits, unsigned xshift)
+{
+	put_unaligned_le32(codeword | (xshift << 16) | (nbits << 24), (u8 *)e);
+}
+
 /*
  * To make it faster to output matches, compute the "full" match length
  * codewords, i.e. the concatenation of the litlen codeword and the extra bits
- * for each possible match length.
+ * for each possible match length.  The symbols that the block uses are those
+ * listed in c->codes, the dynamic codes, even when @codes is the static codes,
+ * which use every symbol.
  */
 static void
 deflate_compute_full_len_codewords(struct libdeflate_compressor *c,
 				   const struct deflate_codes *codes)
 {
-	u32 len;
+	const struct deflate_codes *used = &c->codes;
+	unsigned i = used->num_used_litlen_syms;
 
 	STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN +
 		      DEFLATE_MAX_EXTRA_LENGTH_BITS <= 32);
 
-	for (len = DEFLATE_MIN_MATCH_LEN; len <= DEFLATE_MAX_MATCH_LEN; len++) {
-		unsigned slot = deflate_length_slot[len];
-		unsigned litlen_sym = DEFLATE_FIRST_LEN_SYM + slot;
-		u32 extra_bits = len - deflate_length_slot_base[slot];
+	/*
+	 * Only the lengths whose symbols are used are needed, and small blocks
+	 * use few.  The length symbols are last in the list of used symbols.
+	 * Length 258, the last slot's, is also in the range of the slot before
+	 * it, so the slots must go in increasing order.
+	 */
+	while (i > 0 && used->used_litlen_syms[i - 1] >= DEFLATE_FIRST_LEN_SYM)
+		i--;
+	for (; i < used->num_used_litlen_syms; i++) {
+		unsigned litlen_sym = used->used_litlen_syms[i];
+		unsigned slot = litlen_sym - DEFLATE_FIRST_LEN_SYM;
+		u32 codeword = codes->codewords.litlen[litlen_sym];
+		unsigned len = codes->lens.litlen[litlen_sym];
+		unsigned num_extra_bits = deflate_extra_length_bits[slot];
+		u32 base = deflate_length_slot_base[slot];
+		u32 extra_bits;
 
-		c->o.length.codewords[len] =
-			codes->codewords.litlen[litlen_sym] |
-			(extra_bits << codes->lens.litlen[litlen_sym]);
-		c->o.length.lens[len] = codes->lens.litlen[litlen_sym] +
-					deflate_extra_length_bits[slot];
+		for (extra_bits = 0; extra_bits < (1U << num_extra_bits);
+		     extra_bits++) {
+			deflate_set_tok_entry(&TOK_TABLE(c)[TOK_LEN_BASE] +
+					      (base + extra_bits),
+					      codeword | (extra_bits << len),
+					      len + num_extra_bits, 0);
+		}
 	}
 }
+
+#if defined(ARCH_X86_32) || defined(ARCH_X86_64)
+#  include "x86/write_tokens.h"
+#endif
 
 /* Write a match to the output buffer. */
 #define WRITE_MATCH(c_, codes_, length_, offset_, offset_slot_)		\
@@ -1820,8 +2050,8 @@ do {									\
 	/* Litlen symbol and extra length bits */			\
 	STATIC_ASSERT(CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +		\
 				 DEFLATE_MAX_EXTRA_LENGTH_BITS));	\
-	ADD_BITS(c__->o.length.codewords[length__],			\
-		 c__->o.length.lens[length__]);				\
+	ADD_BITS(TOK_CODEWORD(LENGTH_ENTRY(c__, length__)),		\
+		 TOK_NBITS(LENGTH_ENTRY(c__, length__)));		\
 									\
 	if (!CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +			\
 			DEFLATE_MAX_EXTRA_LENGTH_BITS +			\
@@ -1843,6 +2073,41 @@ do {									\
 									\
 	FLUSH_BITS();							\
 } while (0)
+
+#ifndef deflate_fill_run
+/*
+ * Write the tokens of a run of FAST_SKIP_LEN literals.  Passing the pointers
+ * as restrict parameters saves clang a check for overlap.
+ */
+static forceinline void
+deflate_fill_run(u8 * restrict tok, const u8 * restrict in)
+{
+	unsigned i;
+
+	/* Unrolling would only add code. */
+	NO_UNROLL_LOOP
+	for (i = 0; i < FAST_SKIP_LEN; i += 2)
+		put_unaligned_le32(in[i] | ((u32)in[i + 1] << TOK_B_SHIFT),
+				   tok + 2 * i);
+}
+#endif
+
+/*
+ * Write the tokens of the runs of literals that deflate_compress_fastest()
+ * skipped and only counted.  Only a Huffman-coded block needs them.
+ */
+static void
+deflate_fill_runs(struct libdeflate_compressor *c, const u8 *block_begin)
+{
+	u32 run = c->p.f.runs_head;
+
+	while (run != FAST_RUNS_END) {
+		u8 *tok = &c->p.f.tokens[run];
+
+		run = get_unaligned_le32(tok + 4);
+		deflate_fill_run(tok, block_begin + get_unaligned_le32(tok));
+	}
+}
 
 /*
  * Choose the best type of block to use (dynamic Huffman, static Huffman, or
@@ -1885,6 +2150,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	u32 uncompressed_cost = 3;
 	u32 best_cost;
 	struct deflate_codes *codes;
+	const u16 *used_sym = c->codes.used_litlen_syms;
 	unsigned sym;
 
 	ASSERT(block_length >= MIN_BLOCK_LENGTH ||
@@ -1895,33 +2161,33 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	ASSERT(out_next <= os->end);
 	ASSERT(!os->overflow);
 
-	/* Precompute the precode items and build the precode. */
-	deflate_precompute_huffman_header(c);
+	if (!c->no_dynamic) {
+		/* Precompute the precode items and build the precode. */
+		deflate_precompute_huffman_header(c);
 
-	/* Account for the cost of encoding dynamic Huffman codes. */
-	dynamic_cost += 5 + 5 + 4 + (3 * c->o.precode.num_explicit_lens);
-	for (sym = 0; sym < DEFLATE_NUM_PRECODE_SYMS; sym++) {
-		u32 extra = deflate_extra_precode_bits[sym];
+		/* Account for the cost of encoding dynamic Huffman codes. */
+		dynamic_cost += 5 + 5 + 4 +
+				(3 * c->o.precode.num_explicit_lens);
+		for (sym = 0; sym < DEFLATE_NUM_PRECODE_SYMS; sym++) {
+			u32 extra = deflate_extra_precode_bits[sym];
 
-		dynamic_cost += c->o.precode.freqs[sym] *
-				(extra + c->o.precode.lens[sym]);
+			dynamic_cost += c->o.precode.freqs[sym] *
+					(extra + c->o.precode.lens[sym]);
+		}
 	}
 
-	/* Account for the cost of encoding literals. */
-	for (sym = 0; sym < 144; sym++) {
+	/*
+	 * Account for the cost of encoding the literals and the end-of-block
+	 * symbol.  The used ones begin the list of used symbols, and the
+	 * end-of-block symbol is always used.
+	 */
+	do {
+		sym = *used_sym++;
 		dynamic_cost += c->freqs.litlen[sym] *
 				c->codes.lens.litlen[sym];
-		static_cost += c->freqs.litlen[sym] * 8;
-	}
-	for (; sym < 256; sym++) {
-		dynamic_cost += c->freqs.litlen[sym] *
-				c->codes.lens.litlen[sym];
-		static_cost += c->freqs.litlen[sym] * 9;
-	}
-
-	/* Account for the cost of encoding the end-of-block symbol. */
-	dynamic_cost += c->codes.lens.litlen[DEFLATE_END_OF_BLOCK];
-	static_cost += 7;
+		static_cost += c->freqs.litlen[sym] *
+			       c->static_codes.lens.litlen[sym];
+	} while (sym != DEFLATE_END_OF_BLOCK);
 
 	/* Account for the cost of encoding lengths. */
 	for (sym = DEFLATE_FIRST_LEN_SYM;
@@ -1955,7 +2221,8 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	 * Choose and output the cheapest type of block.  If there is a tie,
 	 * prefer uncompressed, then static, then dynamic.
 	 */
-
+	if (c->no_dynamic)
+		dynamic_cost = UINT32_MAX;
 	best_cost = MIN(dynamic_cost, MIN(static_cost, uncompressed_cost));
 
 	/* If the block isn't going to fit, then stop early. */
@@ -1963,6 +2230,12 @@ deflate_flush_block(struct libdeflate_compressor *c,
 		os->overflow = true;
 		return;
 	}
+#ifdef deflate_write_tokens_avx2
+	/* deflate_write_tokens_avx2() needs 32 bytes of room after the block */
+	c->tok_vector = c->tok_avx2 &&
+			DIV_ROUND_UP(bitcount + best_cost, 8) + 32 <=
+			(size_t)(os->end - out_next);
+#endif
 	/*
 	 * Else, now we know that the block fits, so no further bounds checks on
 	 * the output buffer are required until the next block.
@@ -2024,6 +2297,7 @@ deflate_flush_block(struct libdeflate_compressor *c,
 		/* Dynamic Huffman block */
 
 		codes = &c->codes;
+		deflate_make_huffman_codewords(codes);
 		STATIC_ASSERT(CAN_BUFFER(1 + 2 + 5 + 5 + 4 + 3));
 		ADD_BITS(is_final_block, 1);
 		ADD_BITS(DEFLATE_BLOCKTYPE_DYNAMIC_HUFFMAN, 2);
@@ -2079,6 +2353,106 @@ deflate_flush_block(struct libdeflate_compressor *c,
 	/* Output the literals and matches for a dynamic or static block. */
 	ASSERT(bitcount <= 7);
 	deflate_compute_full_len_codewords(c, codes);
+	if (c->tok_end != NULL)
+		deflate_fill_runs(c, block_begin);
+	if (c->tok_end != NULL) {
+		/* Output the literals and matches from the tokens. */
+		const u8 *tok = c->tok_begin;
+		u8 * const tok_end = c->tok_end;
+		unsigned i;
+
+		STATIC_ASSERT(TOK_TABLE_SIZE <= 1 << TOK_X_SHIFT);
+		STATIC_ASSERT(DEFLATE_MAX_EXTRA_OFFSET_BITS <=
+			      TOK_B_SHIFT - TOK_X_SHIFT);
+		STATIC_ASSERT(TOK_EOB < 1 << (32 - TOK_B_SHIFT));
+		STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN +
+			      DEFLATE_MAX_EXTRA_LENGTH_BITS <= 24);
+		STATIC_ASSERT(MAX_LITLEN_CODEWORD_LEN <= 16 &&
+			      MAX_OFFSET_CODEWORD_LEN <= 16);
+
+		/*
+		 * Add to the table the used literals and the end-of-block
+		 * symbol, which begin the list of used symbols, and then the
+		 * offset slots that have codewords.  The list of used offset
+		 * symbols can't be used for those: it is empty when fewer than
+		 * two are used, yet two then have codewords.
+		 */
+		used_sym = c->codes.used_litlen_syms;
+		do {
+			sym = *used_sym++;
+			deflate_set_tok_entry(&TOK_TABLE(c)[sym],
+					      codes->codewords.litlen[sym],
+					      codes->lens.litlen[sym], 0);
+		} while (sym != DEFLATE_END_OF_BLOCK);
+		for (i = 0; i < ARRAY_LEN(deflate_extra_offset_bits); i++) {
+			if (codes->lens.offset[i] != 0)
+				deflate_set_tok_entry(
+					&TOK_TABLE(c)[TOK_OFF_BASE + i],
+					codes->codewords.offset[i],
+					codes->lens.offset[i] +
+						deflate_extra_offset_bits[i],
+					codes->lens.offset[i]);
+		}
+		deflate_set_tok_entry(&TOK_TABLE(c)[TOK_NONE], 0, 0, 0);
+#ifdef deflate_write_tokens_avx2
+		if (c->tok_vector) {
+			put_unaligned_le32(TOK_ONE(TOK_EOB), tok_end);
+			/* Otherwise, clang vectorizes it with masks. */
+			NO_VECTORIZE_LOOP
+			for (i = 1; i < 8; i++)
+				put_unaligned_le32(TOK_ONE(TOK_NONE),
+						   tok_end + 4 * i);
+			os->bitbuf = bitbuf;
+			os->bitcount = bitcount;
+			os->next = out_next;
+			deflate_write_tokens_avx2(TOK_TABLE(c), tok, tok_end,
+						  os, c->tok_gather);
+			return;
+		}
+#endif
+		for (; tok != tok_end; tok += 4) {
+			const u32 t = get_unaligned_le32(tok);
+			const u8 * const ea =
+				TOK_ENTRY(c, t & ((1 << TOK_X_SHIFT) - 1));
+			const u8 * const eb = TOK_ENTRY(c, t >> TOK_B_SHIFT);
+			const unsigned na = TOK_NBITS(ea);
+			bitbuf_t bits = TOK_CODEWORD(ea);
+#if SIZE_MAX > 0xFFFFFFFF
+			STATIC_ASSERT(CAN_BUFFER(
+				MAX_LITLEN_CODEWORD_LEN +
+				DEFLATE_MAX_EXTRA_LENGTH_BITS +
+				MAX_OFFSET_CODEWORD_LEN +
+				DEFLATE_MAX_EXTRA_OFFSET_BITS));
+			bits |= (bitbuf_t)TOK_CODEWORD16(eb) << na;
+			bits |= (bitbuf_t)TOK_EXTRA_BITS(t) <<
+				(na + TOK_XSHIFT(eb));
+			ADD_BITS(bits, na + TOK_NBITS(eb));
+#else
+			/*
+			 * A 32-bit bitbuffer takes a match in three parts.
+			 * Only an offset slot's entry has a nonzero xshift.
+			 */
+			const unsigned xshift = TOK_XSHIFT(eb);
+
+			STATIC_ASSERT(
+				CAN_BUFFER(MAX_LITLEN_CODEWORD_LEN +
+					   DEFLATE_MAX_EXTRA_LENGTH_BITS) &&
+				CAN_BUFFER(MAX_OFFSET_CODEWORD_LEN) &&
+				CAN_BUFFER(DEFLATE_MAX_EXTRA_OFFSET_BITS));
+			ADD_BITS(bits, na);
+			FLUSH_BITS();
+			if (xshift != 0) {
+				ADD_BITS(TOK_CODEWORD16(eb), xshift);
+				FLUSH_BITS();
+				ADD_BITS(TOK_EXTRA_BITS(t),
+					 TOK_NBITS(eb) - xshift);
+			} else {
+				ADD_BITS(TOK_CODEWORD16(eb), TOK_NBITS(eb));
+			}
+#endif
+			FLUSH_BITS();
+		}
+	} else
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 	if (sequences == NULL) {
 		/* Output the literals and matches from the minimum-cost path */
@@ -2463,6 +2837,39 @@ deflate_choose_match(struct libdeflate_compressor *c,
 }
 
 /*
+ * The part of a match's token that depends only on its offset slot: the token
+ * is length + (offset << TOK_X_SHIFT) + this value.
+ */
+#define T(slot_, base_)							\
+	(((u32)(TOK_OFF_BASE + (slot_)) << TOK_B_SHIFT) +		\
+	 TOK_LEN_BASE - ((u32)(base_) << TOK_X_SHIFT))
+static const u32 deflate_offset_slot_token[] = {
+	T(0, 1),      T(1, 2),      T(2, 3),      T(3, 4),
+	T(4, 5),      T(5, 7),      T(6, 9),      T(7, 13),
+	T(8, 17),     T(9, 25),     T(10, 33),    T(11, 49),
+	T(12, 65),    T(13, 97),    T(14, 129),   T(15, 193),
+	T(16, 257),   T(17, 385),   T(18, 513),   T(19, 769),
+	T(20, 1025),  T(21, 1537),  T(22, 2049),  T(23, 3073),
+	T(24, 4097),  T(25, 6145),  T(26, 8193),  T(27, 12289),
+	T(28, 16385), T(29, 24577),
+};
+#undef T
+
+/* Tally a match's offset symbol (not its length) and return its token. */
+static forceinline u32
+deflate_tally_match_token(struct libdeflate_compressor *c,
+			  u32 length, u32 offset)
+{
+	unsigned offset_slot = deflate_get_offset_slot(offset);
+
+	STATIC_ASSERT(ARRAY_LEN(deflate_offset_slot_token) ==
+		      ARRAY_LEN(deflate_offset_slot_base));
+	c->freqs.offset[offset_slot]++;
+	return length + (offset << TOK_X_SHIFT) +
+	       deflate_offset_slot_token[offset_slot];
+}
+
+/*
  * Decrease the maximum and nice match lengths if we're approaching the end of
  * the input buffer.
  */
@@ -2643,84 +3050,706 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
 	return out_next - out;
 }
 
+/* The fewest bytes that must remain for an iteration of the main loop */
+#define FAST_MIN_REMAINING	16
+
 /*
- * This is a faster variant of deflate_compress_greedy().  It uses the
- * ht_matchfinder rather than the hc_matchfinder.  It also skips the block
- * splitting algorithm and just uses fixed length blocks.  c->max_search_depth
- * has no effect with this algorithm, as it is hardcoded in ht_matchfinder.h.
+ * For the level 1 loop: GCC_OPAQUE() hides from gcc where a value came from,
+ * which prevents some needless copies and recomputations (see each use).
+ * fast_sym_t is as wide as an index, which saves widening, except with clang
+ * outside arm64, where u32 is faster.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#  define GCC_OPAQUE(x)	__asm__("" : "+r" (x))
+#else
+#  define GCC_OPAQUE(x)	((void)0)
+#endif
+#if defined(__clang__) && !defined(ARCH_ARM64)
+typedef u32 fast_sym_t;
+#else
+typedef size_t fast_sym_t;
+#endif
+
+/*
+ * Prepare to compress an input at level 1.  Return where to compress it from,
+ * with the hash tables valid for that location.
+ *
+ * Normally, that is the input itself, and every bucket is pointed at its first
+ * byte, so that no candidate precedes it.  For an input of up to FAST_COPY_MAX
+ * bytes, a copy costs less than that reset, so the input is instead copied into
+ * c->p.f.copy_buf after the copies of earlier inputs, and each copy is zeroed
+ * after it is compressed.  A bucket left over from an earlier input then
+ * points at zero bytes.  Only zero bytes match them, and those are looked up
+ * in bucket 0, because lz_hash() of 0 is 0.  Bucket 0 and the bucket of the
+ * input's first bytes are set as a reset sets them, and no other bucket could
+ * match the first byte, so the output is the same as after a reset.  This
+ * holds for hash_tab, which takes 4-byte matches, and for hash3_tab, which
+ * takes 3-byte ones and is used only by small inputs.  The tables are reset
+ * when the buffer is full and after a larger input.
+ */
+static const u8 *
+deflate_fastest_begin(struct libdeflate_compressor *c, const u8 *in,
+		      size_t in_nbytes)
+{
+	u16 *tab = c->p.f.hash_tab;
+	size_t n;
+
+	STATIC_ASSERT(FAST_COPY_MAX <= FAST_COPY_BUF &&
+		      FAST_COPY_BUF <= DEFLATE_MAX_MATCH_OFFSET);
+	/*
+	 * The reasoning above relies on lz_hash() of 0 being 0, on matches
+	 * being at least as long as the hashed sequences, and on each position
+	 * in a table being at least 4 bytes before its input's end: the main
+	 * loop stops FAST_MIN_REMAINING - 1 bytes before the end and inserts
+	 * positions up to 3 bytes ahead, and deflate_fastest_bounded() inserts
+	 * only such positions.
+	 */
+	ASSERT(lz_hash(0, FAST_HASH_ORDER) == 0);
+	STATIC_ASSERT(FAST_MIN_REMAINING - 1 - 3 >= 4);
+	if (in_nbytes <= FAST_COPY_MAX) {
+		const bool fits = c->p.f.copy_pos <= FAST_COPY_BUF - in_nbytes;
+
+		if (!fits)
+			c->p.f.copy_pos = 0;
+		in = memcpy(&c->p.f.copy_buf[c->p.f.copy_pos], in, in_nbytes);
+		c->p.f.copy_pos += in_nbytes;
+		if (fits) {
+			/* in_nbytes > c->max_passthrough_size >= 4 */
+			const u32 seq = get_unaligned_le32(in);
+			tab[0] = (u16)(uintptr_t)in;
+			tab[lz_hash(seq, FAST_HASH_ORDER)] = (u16)(uintptr_t)in;
+			c->p.f.hash3_tab[0] = (u16)(uintptr_t)in;
+			c->p.f.hash3_tab[lz_hash(seq & 0xFFFFFF,
+						 FAST_HASH3_ORDER)] =
+				(u16)(uintptr_t)in;
+			return in;
+		}
+	} else {
+		c->p.f.copy_pos = FAST_COPY_BUF;
+	}
+	/*
+	 * Point every bucket at the first byte.  On x86_64, rep stosq does this
+	 * fastest, because it writes whole cache lines without reading them
+	 * first.  It isn't used under MemorySanitizer, which doesn't see stores
+	 * made by asm.  Elsewhere, set 8 bytes of the table and then keep
+	 * doubling the part that is set: that is as fast as memset(), and a
+	 * loop over the buckets isn't.
+	 */
+#if defined(ARCH_X86_64) && (defined(__GNUC__) || defined(__clang__)) && \
+	!__has_feature(memory_sanitizer)
+	n = sizeof(c->p.f.hash_tab) / 8;
+	__asm__ volatile("rep stosq" : "+D" (tab), "+c" (n)
+			 : "a" (0x0001000100010001ULL * (u16)(uintptr_t)in)
+			 : "memory");
+#else
+	STATIC_ASSERT((sizeof(c->p.f.hash_tab) &
+		       (sizeof(c->p.f.hash_tab) - 1)) == 0);
+	for (n = 0; n < 4; n++)
+		tab[n] = (u16)(uintptr_t)in;
+	/* Unrolling would only add code. */
+	NO_UNROLL_LOOP
+	for (n = 4 * sizeof(tab[0]); n < sizeof(c->p.f.hash_tab); n *= 2)
+		memcpy((u8 *)tab + n, tab, n);
+#endif
+	if (in_nbytes <= FAST_COPY_MAX)
+		memcpy(c->p.f.hash3_tab, c->p.f.hash_tab,
+		       sizeof(c->p.f.hash3_tab));
+	return in;
+}
+
+#define FAST_LITERAL(lit_)						\
+do {									\
+	const u32 lit__ = (lit_);					\
+									\
+	c->freqs.litlen[lit__]++;					\
+	put_unaligned_le32(TOK_ONE(lit__), tok);			\
+	tok += 4;							\
+} while (0)
+
+/* f * log2(f) * 256, with log2 interpolated between powers of 2 (f >= 1) */
+static forceinline u32
+deflate_flog2f(u32 f)
+{
+	const unsigned b = bsr32(f);
+
+	return f * ((b << 8) + ((f << 8) >> b) - 256);
+}
+
+/*
+ * For a small block: return whether, by an estimate from its symbol
+ * frequencies, outputting it with the static codes or uncompressed is sure to
+ * be cheaper than with codes of its own, so that those codes needn't be built.
+ * Either way, list its used litlen symbols, which deflate_flush_block() needs.
+ * The estimate is the entropy plus a header cost fitted to the blocks of
+ * Silesia cut into 64 to 333 bytes, less a margin of 32 bits.
+ */
+static bool
+deflate_static_surely_best(struct libdeflate_compressor *c,
+			   const u8 *block_begin, u32 block_length)
+{
+	const u32 *freqs = c->freqs.litlen;
+	u16 *used = c->codes.used_litlen_syms;
+	u64 * const map = c->p.f.used_map;
+	unsigned n = 0, i, sym, prev = -1;
+	/* Bits with the static codes; extra bits; symbol counts; gaps */
+	u32 stat = 3, extra = 0, num_lit = 0, num_off = 0, used_off = 0;
+	u32 gaps = 0;
+	/* The sum of f * log2(f) * 256 over the used symbols */
+	u32 sum = 0;
+
+	/* The symbols that deflate_fastest_bounded() didn't note */
+	map[block_begin[0] / 64] |= (u64)1 << (block_begin[0] % 64);
+	map[DEFLATE_END_OF_BLOCK / 64] |= (u64)1 << (DEFLATE_END_OF_BLOCK % 64);
+	for (i = 0; i < ARRAY_LEN(c->p.f.used_map); i++) {
+		u64 bits = map[i];
+
+		for (; bits != 0; bits &= bits - 1) {
+			const u32 f = freqs[sym = 64 * i + bsf64(bits)];
+
+			used[n++] = sym;
+			num_lit += f;
+			sum += deflate_flog2f(f);
+			stat += f * c->static_codes.lens.litlen[sym];
+			if (sym >= DEFLATE_FIRST_LEN_SYM)
+				extra += f * deflate_extra_length_bits[
+						sym - DEFLATE_FIRST_LEN_SYM];
+			gaps += (sym != prev + 1);
+			prev = sym;
+		}
+	}
+	c->codes.num_used_litlen_syms = n;
+	for (sym = 0; sym < DEFLATE_NUM_OFFSET_SYMS; sym++) {
+		const u32 f = c->freqs.offset[sym];
+
+		if (f != 0) {
+			num_off += f;
+			used_off++;
+			sum += deflate_flog2f(f);
+			extra += f * deflate_extra_offset_bits[sym];
+		}
+	}
+	stat += 5 * num_off;
+	return 256 * MIN(stat + extra, 8 * block_length + 42) + sum <=
+	       deflate_flog2f(num_lit) +
+	       (num_off ? deflate_flog2f(num_off) : 0) +
+	       256 * (96 + 5 * gaps + used_off) + 192 * num_lit +
+	       896 * num_off;
+}
+
+/* The length of the match at m for p, of at least 'len' bytes */
+static forceinline u32
+deflate_fastest_extend(const u8 *p, const u8 *m, u32 len, u32 max_len)
+{
+	while (len + 8 <= max_len) {
+		const u64 x = get_unaligned_le64(m + len) ^
+			      get_unaligned_le64(p + len);
+
+		if (x != 0)
+			return len + (bsf64(x) >> 3);
+		len += 8;
+	}
+	while (len < max_len && m[len] == p[len])
+		len++;
+	return len;
+}
+
+/*
+ * Compress in_next..in_end one position at a time: the bytes at the end of an
+ * input where the main loop of deflate_compress_fastest() can't look, or all of
+ * a small input.  A small input also gets 3-byte matches (from hash3_tab), lazy
+ * matching after a match shorter than FAST_LAZY_LEN, and all of a match's
+ * positions inserted.
+ */
+static u8 *
+deflate_fastest_bounded(struct libdeflate_compressor *c, u8 *tok,
+			const u8 *in_next, const u8 *in_end, bool small)
+{
+#define FAST_NOTE(sym_)	\
+	(c->p.f.used_map[(sym_) / 64] |= (u64)1 << ((sym_) % 64))
+	/* A match deferred from the previous position, if prev_len != 0 */
+	u32 prev_len = 0, prev_dist = 0;
+	unsigned sym;
+
+	while (in_end - in_next >= 4) {
+		const u32 seq = get_unaligned_le32(in_next);
+		const size_t pos = (size_t)(uintptr_t)in_next;
+		const u32 max_len = MIN(in_end - in_next,
+					DEFLATE_MAX_MATCH_LEN);
+		u16 * const b = &c->p.f.hash_tab[lz_hash(seq, FAST_HASH_ORDER)];
+		u16 * const b3 = &c->p.f.hash3_tab[lz_hash(seq & 0xFFFFFF,
+							   FAST_HASH3_ORDER)];
+		const u8 *m = in_next + (ptrdiff_t)((*b - pos) |
+				~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1));
+		const u8 *m3 = in_next + (ptrdiff_t)((*b3 - pos) |
+				~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1));
+		u32 len = 0, n;
+
+		*b = pos;
+		if (get_unaligned_le32(m) == seq)
+			len = deflate_fastest_extend(in_next, m, 4, max_len);
+		if (small) {
+			*b3 = pos;
+			/* The longer match; the 4-byte table's on a tie */
+			if (((get_unaligned_le32(m3) ^ seq) << 8) == 0) {
+				n = deflate_fastest_extend(in_next, m3, 3,
+							   max_len);
+				if (n > len) {
+					len = n;
+					m = m3;
+				}
+			}
+		}
+		if (prev_len != 0) {
+			/* Take the longer match, the previous one on a tie */
+			if (len <= prev_len) {
+				in_next--;
+				len = prev_len;
+				m = in_next - prev_dist;
+				prev_len = 0;
+				n = 2;
+				goto emit;
+			}
+			FAST_NOTE(in_next[-1]);
+			FAST_LITERAL(in_next[-1]);
+			prev_len = 0;
+		} else if (len == 0) {
+			FAST_NOTE(*in_next);
+			FAST_LITERAL(*in_next++);
+			continue;
+		} else if (small && len < FAST_LAZY_LEN &&
+			   in_end - in_next >= 5) {
+			prev_len = len;
+			prev_dist = in_next - m;
+			in_next++;
+			continue;
+		}
+		n = 1;
+	emit:
+		sym = DEFLATE_FIRST_LEN_SYM + deflate_length_slot[len];
+		c->freqs.litlen[sym]++;
+		FAST_NOTE(sym);
+		put_unaligned_le32(deflate_tally_match_token(c, len,
+							     in_next - m), tok);
+		tok += 4;
+		/* For a small input, insert the rest of the match */
+		for (; small && n < len && in_end - (in_next + n) >= 4; n++) {
+			const u32 s = get_unaligned_le32(in_next + n);
+			const u16 v = (uintptr_t)(in_next + n);
+
+			c->p.f.hash_tab[lz_hash(s, FAST_HASH_ORDER)] = v;
+			c->p.f.hash3_tab[lz_hash(s & 0xFFFFFF,
+						 FAST_HASH3_ORDER)] = v;
+		}
+		in_next += len;
+	}
+	while (in_next != in_end) {
+		FAST_NOTE(*in_next);
+		FAST_LITERAL(*in_next++);
+	}
+	return tok;
+}
+
+/*
+ * This is a faster variant of deflate_compress_greedy().  It uses its own hash
+ * table rather than the hc_matchfinder, and fixed-length blocks rather than
+ * the block splitting algorithm.  c->max_search_depth and c->nice_match_length
+ * have no effect on it.
+ *
+ * Each hash bucket holds the low 16 bits of a position's address, which always
+ * gives a distance from 1 to 32768.  So the table never needs rebasing, and the
+ * byte comparison alone rejects a stale candidate.  The buckets start out
+ * pointing at the first byte, which is always a literal, so no candidate
+ * precedes the input; deflate_fastest_begin() sets this up, or an equivalent
+ * state for a copied input.  Each iteration hashes and compares two positions,
+ * 8 bytes at a time, so two literals cost one hard-to-predict branch.  A match
+ * of 8 or more bytes at either position is preferred, and at most a match's
+ * first 4 positions are inserted.
  */
 static void
 deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 			 const u8 *in, size_t in_nbytes,
 			 struct deflate_output_bitstream *os)
 {
-	const u8 *in_next = in;
+	/* The input, or its copy if it has at most FAST_COPY_MAX bytes */
+	const u8 * const in_begin = deflate_fastest_begin(c, in, in_nbytes);
+	/* Whether the input is compressed by deflate_fastest_bounded() alone */
+	const bool small = in_nbytes <= FAST_SMALL_MAX;
+	const u8 *in_next = in_begin;
 	const u8 *in_end = in_next + in_nbytes;
-	const u8 *in_cur_base = in_next;
-	u32 max_len = DEFLATE_MAX_MATCH_LEN;
-	u32 nice_len = MIN(c->nice_match_length, max_len);
-	u32 next_hash = 0;
+	/*
+	 * Where the current stretch without a match began; skipping starts
+	 * FAST_SKIP_AFTER bytes later.  It is an integer, because it can be
+	 * before the input.
+	 */
+	uintptr_t skip_from = (uintptr_t)in_next;
+#define FAST_SKIP_START	((const u8 *)(skip_from + FAST_SKIP_AFTER))
+	/*
+	 * Long matches that start no later than this have room for the 40-byte
+	 * comparison and the reads after it.  It is an integer, because it can
+	 * be before the input.
+	 */
+	const uintptr_t in_far = (uintptr_t)in_end - (40 + 7 + 8);
+	/* Used only when a block ends, so kept in memory, not in a register */
+	struct deflate_output_bitstream * volatile const os_mem = os;
 
-	ht_matchfinder_init(&c->p.f.ht_mf);
-
+	if (small)
+		memset(c->p.f.used_map, 0, sizeof(c->p.f.used_map));
 	do {
 		/* Starting a new DEFLATE block */
 
 		const u8 * const in_block_begin = in_next;
-		const u8 * const in_max_block_end = choose_max_block_end(
+		/* Where the main loop stops: block end, or near input end */
+		const u8 *in_stop = choose_max_block_end(
 				in_next, in_end, FAST_SOFT_MAX_BLOCK_LENGTH);
-		struct deflate_sequence *seq = c->p.f.sequences;
+		const u8 *in_limit;
+		u8 *tok = c->p.f.tokens;
+		size_t h0 = 0, h1 = 0;
+		u64 seq8;
 
-		deflate_begin_sequences(c, seq);
+		deflate_reset_symbol_frequencies(c);
+		c->p.f.runs_head = FAST_RUNS_END;
+		c->p.f.runs_link = NULL;
 
-		do {
-			u32 length;
-			u32 offset;
-			size_t remaining = in_end - in_next;
+#define FAST_HASH(seq_)		lz_hash((u32)(seq_), FAST_HASH_ORDER)
 
-			if (unlikely(remaining < DEFLATE_MAX_MATCH_LEN)) {
-				max_len = remaining;
-				if (max_len < HT_MATCHFINDER_REQUIRED_NBYTES) {
-					do {
-						deflate_choose_literal(c,
-							*in_next++, false, seq);
-					} while (--max_len);
-					break;
+		if (in_next == in_begin)
+			FAST_LITERAL(*in_next++);
+		if (in_stop == in_end)
+			in_stop = in_end - in_next >= FAST_MIN_REMAINING &&
+				  !small ?
+				  in_end - (FAST_MIN_REMAINING - 1) : in_next;
+		/* Stopping where skipping starts, too, saves the loop a test */
+		in_limit = MIN(in_stop, FAST_SKIP_START);
+	next_run:
+		if (in_next < in_limit) {
+			seq8 = get_unaligned_le64(in_next);
+			h0 = FAST_HASH(seq8);
+			h1 = FAST_HASH(seq8 >> 8);
+		}
+
+		/*
+		 * h0 and h1 are the hashes of in_next and in_next + 1.  Testing
+		 * first for a long match at either position, then for a short
+		 * one, makes each outcome cost one hard-to-predict branch.  The
+		 * table is reached through 'c', because a pointer of its own
+		 * would cost gcc a register.
+		 */
+		while (in_next < in_limit) {
+			const size_t pos = (size_t)(uintptr_t)in_next;
+			const size_t pos1 = pos + 1;
+			/* The hashes of the next two positions */
+			size_t h2, h3;
+			/* The negated distances of the two candidates */
+			size_t neg0, neg1;
+			/* The candidates' bytes, and those at in_next + 1 */
+			u64 cand0, cand1, seq1;
+			/* Where the match starts */
+			const u8 *base;
+			fast_sym_t lit0, lit1, len;
+			unsigned n;
+
+#if defined(__clang__) && !defined(ARCH_ARM64)
+			/*
+			 * Hide 'c' from clang, which otherwise keeps separate
+			 * addresses for the table and the frequencies and
+			 * spills one of them.  arm64 has enough registers.
+			 */
+			__asm__("" : "+r" (c));
+#endif
+			/* Own loads: taking these from seq8 needs shifts */
+			h2 = FAST_HASH(get_unaligned_le32(in_next + 2));
+			h3 = FAST_HASH(get_unaligned_le32(in_next + 3));
+			seq8 = get_unaligned_le64(in_next);
+			/*
+			 * The distance is ((pos - 1 - tab[h]) & 32767) + 1, so
+			 * minus the distance is (tab[h] - pos) | ~32767.
+			 */
+			neg0 = (c->p.f.hash_tab[h0] - pos) |
+			       ~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1);
+			c->p.f.hash_tab[h0] = pos;
+			neg1 = c->p.f.hash_tab[h1];
+			/* Otherwise, gcc zero-extends the value twice */
+			GCC_OPAQUE(neg1);
+			neg1 = (neg1 - pos1) |
+			       ~(size_t)(DEFLATE_MAX_MATCH_OFFSET - 1);
+			c->p.f.hash_tab[h1] = pos1;
+			cand0 = get_unaligned_le64(in_next + (ptrdiff_t)neg0);
+			seq1 = get_unaligned_le64(in_next + 1);
+			cand1 = get_unaligned_le64(in_next + 1 +
+						   (ptrdiff_t)neg1);
+			lit0 = (u8)seq8;
+			if (unlikely(cand0 == seq8))
+				goto long0;
+			if (unlikely(cand1 == seq1))
+				goto long1;
+			if ((u32)cand0 == (u32)seq8)
+				goto short0;
+			/*
+			 * Count lit0 here, once for both paths that output it:
+			 * with an increment in each path, gcc loads, adds, and
+			 * stores separately.
+			 */
+			c->freqs.litlen[lit0]++;
+			if (unlikely((u32)cand1 == (u32)seq1))
+				goto short1;
+			/* Two literals */
+			lit1 = (u8)(seq8 >> 8);
+			c->freqs.litlen[lit1]++;
+			put_unaligned_le32(lit0 | (lit1 << TOK_B_SHIFT), tok);
+			/* Otherwise, gcc adds 4 to tok before the branches */
+			GCC_OPAQUE(tok);
+			tok += 4;
+			in_next += 2;
+			h0 = h2;
+			h1 = h3;
+			continue;
+
+		short1:
+			/* A counted literal, then a match of 4 to 7 bytes */
+			put_unaligned_le32(TOK_ONE(lit0), tok);
+			tok += 4;
+			base = in_next + 1;
+			neg0 = neg1;
+			n = bsf64(cand1 ^ seq1);
+			goto short_match;
+		short0:
+			/* A match of 4 to 7 bytes */
+			base = in_next;
+			n = bsf64(cand0 ^ seq8);
+		short_match:
+			/*
+			 * The next hashes come from bytes whose address doesn't
+			 * depend on the match length, except on 32-bit targets,
+			 * which would shift 64 bits in steps or call a helper.
+			 */
+			len = n >> 3;
+			ASSERT(len >= 4);
+			if (sizeof(void *) < 8)
+				seq8 = get_unaligned_le64(base + len);
+			else
+				seq8 = get_unaligned_le64(base + 4) >> (n & 24);
+			/* Lengths 3 to 10 have a symbol each */
+			STATIC_ASSERT(DEFLATE_MIN_MATCH_LEN == 3);
+			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM - 3 + len]++;
+			goto match;
+		long1:
+			/* A literal, then a match of 8 bytes or more */
+			FAST_LITERAL(lit0);
+			base = in_next + 1;
+			neg0 = neg1;
+			goto long_match;
+		long0:
+			/* Otherwise, gcc copies in_next every iteration */
+			GCC_OPAQUE(in_next);
+			base = in_next;
+		long_match:
+			/* Otherwise, gcc keeps literal-path addresses live */
+			GCC_OPAQUE(neg0);
+			{
+				/*
+				 * Compare bytes 8-39, where most long matches
+				 * end, 8 at a time without length checks if the
+				 * input is long enough; then 8 at a time while
+				 * 8 fit, then 1 at a time.  lz_extend() does
+				 * more work up front.
+				 */
+				const u8 * const m = base + (ptrdiff_t)neg0;
+				u64 x;
+				u32 max_len;
+				fast_sym_t max_match_len;
+				size_t neg;
+
+				len = 8;
+				if (likely((uintptr_t)base <= in_far)) {
+#define FAR_STEP							\
+	x = get_unaligned_le64(m + len) ^ get_unaligned_le64(base + len); \
+	if (likely(x != 0))						\
+		goto far_differs;					\
+	len += 8;
+					FAR_STEP
+					FAR_STEP
+					FAR_STEP
+					FAR_STEP
 				}
-				nice_len = MIN(nice_len, max_len);
-			}
-			length = ht_matchfinder_longest_match(&c->p.f.ht_mf,
-							      &in_cur_base,
-							      in_next,
-							      max_len,
-							      nice_len,
-							      &next_hash,
-							      &offset);
-			if (length) {
-				/* Match found */
-				deflate_choose_match(c, length, offset, false,
-						     &seq);
-				ht_matchfinder_skip_bytes(&c->p.f.ht_mf,
-							  &in_cur_base,
-							  in_next + 1,
-							  in_end,
-							  length - 1,
-							  &next_hash);
-				in_next += length;
-			} else {
-				/* No match found */
-				deflate_choose_literal(c, *in_next++, false,
-						       seq);
-			}
+				max_len = MIN(in_end - base,
+					      DEFLATE_MAX_MATCH_LEN);
+				NO_UNROLL_LOOP
+				while (len + 8 <= max_len) {
+					x = get_unaligned_le64(m + len) ^
+					    get_unaligned_le64(base + len);
+					if (x != 0) {
+						len += bsf64(x) >> 3;
+						goto far_clamp;
+					}
+					len += 8;
+				}
+				while (len < max_len && base[len] == m[len])
+					len++;
+			far_clamp:
+				/*
+				 * Read the next 8 bytes if they exist;
+				 * otherwise, the loop is about to stop.
+				 * This is a branch, because clamping the
+				 * address would delay the load.
+				 */
+				STATIC_ASSERT(FAST_MIN_REMAINING - 1 >= 8);
+				seq8 = 0;
+				if (base + len > in_end - 8)
+					goto long_tally;
+				/*
+				 * Otherwise, gcc duplicates the code below
+				 * for a match of that length.
+				 */
+				max_match_len = DEFLATE_MAX_MATCH_LEN;
+				GCC_OPAQUE(max_match_len);
+				seq8 = get_unaligned_le64(base + len);
+				if (likely(len != max_match_len))
+					goto long_tally;
+				/*
+				 * A match of the maximum length usually
+				 * continues, as in a run of one byte.  So point
+				 * the next position's bucket at its likely
+				 * match: one byte back if the bytes there
+				 * repeat, else at this match's distance.  A run
+				 * then costs about two bits per match.  The
+				 * match's two insertions are skipped, because
+				 * they could overwrite that bucket.
+				 */
+				neg = neg0;
+				if (seq8 == get_unaligned_le64(base + len - 1))
+					neg = (size_t)0 - 1;
+				c->p.f.hash_tab[FAST_HASH(seq8)] =
+					(size_t)(uintptr_t)(base + len) + neg;
+				c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+						deflate_length_slot[len]]++;
+				goto match_tail;
+			far_differs:
+				{
+					/*
+					 * As for a short match, the next bytes
+					 * come from a word whose address
+					 * doesn't depend on the length: the
+					 * word that differs, or the one 4
+					 * bytes later.
+					 */
+					const unsigned diff_bit = bsf64(x);
+					const u64 w0 = get_unaligned_le64(
+						base + len);
+					const u64 w4 = get_unaligned_le64(
+						base + len + 4);
 
-			/* Check if it's time to output another block. */
-		} while (in_next < in_max_block_end &&
-			 seq < &c->p.f.sequences[FAST_SEQ_STORE_LENGTH]);
+					/*
+					 * No branch: gcc makes a cmov of the
+					 * mask, clang of the unpredictable ?:.
+					 */
+#if defined(__clang__) && __has_builtin(__builtin_unpredictable)
+					seq8 = (__builtin_unpredictable(
+							(diff_bit & 32) != 0) ?
+						w4 : w0) >> (diff_bit & 24);
+#else
+					seq8 = (w0 ^ ((w0 ^ w4) & ((u64)0 -
+							(diff_bit >> 5)))) >>
+					       (diff_bit & 24);
+#endif
+					len += diff_bit >> 3;
+					if (sizeof(void *) < 8)
+						seq8 = get_unaligned_le64(
+							base + len);
+				}
+			}
+		long_tally:
+			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+					deflate_length_slot[len]]++;
+		match:
+			/* A match also inserts in_next + 2 and in_next + 3 */
+			c->p.f.hash_tab[h2] = pos1 + 1;
+			c->p.f.hash_tab[h3] = pos1 + 2;
+		match_tail:
+			h0 = FAST_HASH(seq8);
+			h1 = FAST_HASH(seq8 >> 8);
+			put_unaligned_le32(
+				deflate_tally_match_token(c, len,
+							  (u32)(0 - neg0)),
+				tok);
+			tok += 4;
+			in_next = base + len;
+			skip_from = (uintptr_t)in_next;
+		}
+		/*
+		 * Matches update only skip_from; in_limit catches up here, at
+		 * most once per FAST_SKIP_AFTER bytes.
+		 */
+		if (in_next < MIN(in_stop, FAST_SKIP_START)) {
+			in_limit = MIN(in_stop, FAST_SKIP_START);
+			goto next_run;
+		}
+		if (in_next < in_stop) {
+			/*
+			 * The loop stopped where skipping starts: skip, then
+			 * try two positions, unless too little of the block is
+			 * left.
+			 */
+			skip_from = (uintptr_t)in_stop - FAST_SKIP_AFTER;
+			if (in_stop - in_next > FAST_SKIP_LEN) {
+				const u8 * const end = in_next + FAST_SKIP_LEN;
 
-		deflate_finish_block(c, os, in_block_begin,
-				     in_next - in_block_begin,
-				     c->p.f.sequences, in_next == in_end);
-	} while (in_next != in_end && !os->overflow);
+				/*
+				 * Only count these literals.
+				 * deflate_fill_runs() writes their tokens if
+				 * the block is Huffman coded, which
+				 * incompressible data usually isn't.  Until
+				 * then, their space holds the run's position
+				 * and a link to the next run.
+				 */
+				if (c->p.f.runs_link != NULL)
+					put_unaligned_le32(tok - c->p.f.tokens,
+							   c->p.f.runs_link);
+				else
+					c->p.f.runs_head = tok - c->p.f.tokens;
+				put_unaligned_le32(in_next - in_block_begin,
+						   tok);
+				c->p.f.runs_link = tok + 4;
+				tok += 2 * FAST_SKIP_LEN;
+				STATIC_ASSERT(FAST_SKIP_LEN % 4 == 0);
+				do {
+					c->freqs.litlen[in_next[0]]++;
+					c->freqs.litlen[in_next[1]]++;
+					c->freqs.litlen[in_next[2]]++;
+					c->freqs.litlen[in_next[3]]++;
+					in_next += 4;
+				} while (in_next != end);
+				skip_from = (uintptr_t)(in_next + 2) -
+					    FAST_SKIP_AFTER;
+			}
+			in_limit = MIN(in_stop, FAST_SKIP_START);
+			goto next_run;
+		}
+		if (in_end - in_next < FAST_MIN_REMAINING || small) {
+			tok = deflate_fastest_bounded(c, tok, in_next, in_end,
+						      small);
+			in_next = in_end;
+		}
+
+		if (c->p.f.runs_link != NULL)
+			put_unaligned_le32(FAST_RUNS_END, c->p.f.runs_link);
+		c->tok_begin = c->p.f.tokens;
+		c->tok_end = tok;
+		/* Like deflate_finish_block(), but may skip the codes */
+		c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
+		c->no_dynamic = small &&
+			deflate_static_surely_best(c, in_block_begin,
+						   in_next - in_block_begin);
+		if (!c->no_dynamic)
+			deflate_make_huffman_codes(&c->freqs, &c->codes);
+		deflate_flush_block(c, os_mem, in_block_begin,
+				    in_next - in_block_begin,
+				    NULL, in_next == in_end);
+	} while (in_next != in_end && !os_mem->overflow);
+
+	/* Zero the input's copy: see deflate_fastest_begin() */
+	if (in_nbytes <= FAST_COPY_MAX)
+		memset(&c->p.f.copy_buf[c->p.f.copy_pos - in_nbytes], 0,
+		       in_nbytes);
 }
 
 /*
@@ -4227,6 +5256,16 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		       options->free_func : libdeflate_default_free_func;
 
 	c->compression_level = compression_level;
+	c->tok_end = NULL;
+	c->no_dynamic = false;
+#ifdef deflate_write_tokens_avx2
+	{
+		const u32 features = get_x86_cpu_features();
+
+		c->tok_avx2 = HAVE_AVX2(features);
+		c->tok_gather = features & X86_CPU_FEATURE_GATHER;
+	}
+#endif
 
 	/*
 	 * The higher the compression level, the more we should bother trying to
@@ -4241,8 +5280,9 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		break;
 	case 1:
 		c->impl = deflate_compress_fastest;
-		/* max_search_depth is unused. */
-		c->nice_match_length = 32;
+		/* max_search_depth and nice_match_length are unused. */
+		/* The hash tables aren't valid yet, so mark the buffer full. */
+		c->p.f.copy_pos = FAST_COPY_BUF;
 		break;
 	case 2:
 		c->impl = deflate_compress_greedy;

@@ -54,8 +54,8 @@ typedef s16 mf_pos_t;
  * This is the memory address alignment, in bytes, required for the matchfinder
  * buffers by the architecture-specific implementations of matchfinder_init()
  * and matchfinder_rebase().  "Matchfinder buffer" means an entire struct
- * hc_matchfinder, bt_matchfinder, or ht_matchfinder; the next_tab field of
- * struct hc_matchfinder; or the child_tab field of struct bt_matchfinder.
+ * hc_matchfinder or bt_matchfinder; the next_tab field of struct
+ * hc_matchfinder; or the child_tab field of struct bt_matchfinder.
  *
  * This affects how the entire 'struct deflate_compressor' is allocated, since
  * the matchfinder structures are embedded inside it.

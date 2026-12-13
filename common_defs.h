@@ -682,11 +682,9 @@ bsr64(u64 v)
 	_BitScanReverse64(&i, v);
 	return i;
 #else
-	unsigned i = 0;
-
-	while ((v >>= 1) != 0)
-		i++;
-	return i;
+	if ((v >> 32) != 0)
+		return 32 + bsr32((u32)(v >> 32));
+	return bsr32((u32)v);
 #endif
 }
 
@@ -736,11 +734,9 @@ bsf64(u64 v)
 	_BitScanForward64(&i, v);
 	return i;
 #else
-	unsigned i = 0;
-
-	for (; (v & 1) == 0; v >>= 1)
-		i++;
-	return i;
+	if ((u32)v != 0)
+		return bsf32((u32)v);
+	return 32 + bsf32((u32)(v >> 32));
 #endif
 }
 
