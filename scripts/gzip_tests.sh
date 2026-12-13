@@ -263,6 +263,23 @@ echo hello > file.gz
 assert_error '\<not in gzip format\>' gunzip -f file.gz
 
 
+begin_test 'gzip -t -f does not write non-gzip data to stdout'
+echo hello > file
+# GNU gzip < 1.12 writes non-gzip input to stdout with -t -f.
+if [ "$GZIP" != /bin/gzip ] && [ "$GZIP" != /usr/bin/gzip ]; then
+	gzip -t -f file > out
+	[ ! -s out ]
+	gzip -t -f < file > out
+	[ ! -s out ]
+	gzip -t -f -c file > out
+	[ ! -s out ]
+fi
+if [ "$GUNZIP" != /bin/gunzip ] && [ "$GUNZIP" != /usr/bin/gunzip ]; then
+	gunzip -t -f file > out
+	[ ! -s out ]
+fi
+
+
 begin_test 'Decompressing unsuffixed file only works with -c'
 gzip file
 mv file.gz file
