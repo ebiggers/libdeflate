@@ -1,5 +1,10 @@
 # libdeflate release notes
 
+## [git master branch]
+
+* Improved compression performance at levels 5-9 by walking the hash chains
+  one multi-hop link at a time.  The compressed output remains the same.
+
 ## Version 1.27
 
 * Significantly improved compression and decompression performance, due to a
