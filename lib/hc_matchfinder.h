@@ -439,16 +439,97 @@ hc_matchfinder_longest_match(struct hc_matchfinder * const mf,
 		best_len = lz_extend(in_next, best_matchptr, 4, max_len);
 		if (best_len >= nice_len)
 			goto out;
+		if (multi_hop)
+			goto walk_rest;
 		HC_ADVANCE();
 		if (cur_node4 <= cutoff || !--depth_remaining)
 			goto out;
 	} else {
 		if (cur_node4 <= cutoff || best_len >= nice_len)
 			goto out;
-		HC_BEGIN_WALK();
+		if (multi_hop) {
+			/* 'cur_link' is a whole link; let the loop below
+			 * start loading the link that follows it.  */
+			next_link = cur_link;
+			link_remaining = 0;
+		}
 	}
 
 	/* Check for matches of length >= 5.  */
+
+	if (multi_hop) {
+		/*
+		 * With multi-hop links, each link holds exactly
+		 * HC_MATCHFINDER_HOPS_PER_WORD nodes, so the walk can be
+		 * unrolled by link: no counting of the nodes left in the
+		 * current link, and no conditional switching to the next one.
+		 * The nodes visited and the checks made on them are exactly
+		 * the same as in the generic loop below.
+		 */
+	#if UNALIGNED_ACCESS_IS_FAST
+	#  define HC_IS_CANDIDATE()						\
+		(load_u32_unaligned(matchptr + best_len - 3) ==		\
+		 load_u32_unaligned(in_next + best_len - 3) &&		\
+		 load_u32_unaligned(matchptr) == load_u32_unaligned(in_next))
+	#  define HC_START_LEN	4
+	#else
+	#  define HC_IS_CANDIDATE()	(matchptr[best_len] == in_next[best_len])
+	#  define HC_START_LEN	0
+	#endif
+	/* Try the node @node, which is known to be within the window.  */
+	#define HC_TRY(node)							\
+		do {								\
+			matchptr = &in_base[(mf_pos_t)(node)];			\
+			if (unlikely(HC_IS_CANDIDATE())) {			\
+				len = lz_extend(in_next, matchptr,		\
+						HC_START_LEN, max_len);		\
+				if (len > best_len) {				\
+					best_len = len;				\
+					best_matchptr = matchptr;		\
+					if (best_len >= nice_len)		\
+						goto out;			\
+				}						\
+			}							\
+		} while (0)
+	/* Advance to the node @node, then try it.  */
+	#define HC_STEP(node)							\
+		do {								\
+			if ((mf_pos_t)(node) <= cutoff || !--depth_remaining)	\
+				goto out;					\
+			HC_TRY(node);						\
+		} while (0)
+
+		HC_TRY(cur_node4);
+	walk_rest:
+		/* Visit the nodes left in 'cur_link', if any.  */
+		while (link_remaining != 0) {
+			mf_pos_t node = (mf_pos_t)cur_link;
+
+			cur_link >>= 16;
+			link_remaining--;
+			HC_STEP(node);
+		}
+		/* Visit whole links.  'next_link' is the next one.  */
+		for (;;) {
+			hc_link_t link = next_link;
+
+			next_link = hc_matchfinder_get_link(mf,
+							    hc_last_hop(link));
+			HC_STEP(link);
+			link >>= 16;
+			HC_STEP(link);
+			if (HC_MATCHFINDER_HOPS_PER_WORD > 2) {
+				link >>= 16;
+				HC_STEP(link);
+				link >>= 16;
+				HC_STEP(link);
+			}
+		}
+	#undef HC_STEP
+	#undef HC_TRY
+	#undef HC_START_LEN
+	#undef HC_IS_CANDIDATE
+	}
 
 	for (;;) {
 		for (;;) {
