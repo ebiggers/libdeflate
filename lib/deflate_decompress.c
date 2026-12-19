@@ -372,7 +372,7 @@ do {									\
  * This is purely a performance heuristic; the generic loop supports compound
  * entries too.
  */
-#define COMPOUND_LITLEN_MIN_OUT_BYTES	8192
+#define COMPOUND_LITLEN_MIN_OUT_BYTES	4096
 
 /*
  * Minimum end-of-block (EOB) codeword length required in a dynamic Huffman
