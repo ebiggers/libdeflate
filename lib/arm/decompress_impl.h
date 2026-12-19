@@ -140,7 +140,19 @@ copy_match_neon(u8 *dst, const u8 *src, u32 offset, const u8 *out_next)
 		}
 	}
 }
+/*
+ * Fixed-size 16-byte NEON copy for WHOLE_STEP() in the fastloop, used for
+ * both non-overlapping short matches (offset >= WHOLE_MATCH_MIN_DIST) and
+ * literal dummy copies.
+ */
+static forceinline ATTRIBUTES void
+copy_short_neon(u8 *dst, const u8 *src)
+{
+	STATIC_ASSERT(WHOLE_MATCH_MAX_LEN == 16);
+	vst1q_u8(dst, vld1q_u8(src));
+}
 #  define COPY_MATCH	copy_match_neon
+#  define COPY_SHORT	copy_short_neon
 #  include "../decompress_template.h"
 
 #  if HAVE_NEON_NATIVE

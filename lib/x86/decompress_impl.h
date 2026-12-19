@@ -193,7 +193,20 @@ copy_match_ssse3(u8 *dst, const u8 *src, u32 offset, const u8 *out_next)
 		}
 	}
 }
+/*
+ * Fixed-size 16-byte SIMD copy for WHOLE_STEP() in the fastloop, used for
+ * both non-overlapping short matches (offset >= WHOLE_MATCH_MIN_DIST) and
+ * literal dummy copies.
+ */
+static forceinline ATTRIBUTES void
+copy_short_ssse3(u8 *dst, const u8 *src)
+{
+	STATIC_ASSERT(WHOLE_MATCH_MAX_LEN == 16);
+	_mm_storeu_si128((__m128i *)dst,
+			 _mm_loadu_si128((const __m128i *)src));
+}
 #  define COPY_MATCH	copy_match_ssse3
+#  define COPY_SHORT	copy_short_ssse3
 #  include "../decompress_template.h"
 #endif
 
