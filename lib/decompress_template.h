@@ -73,13 +73,14 @@ ADD_SUFFIX(copy_short_generic)(u8 *dst, const u8 *src)
 #endif
 
 /*
- * Fill all compound litlen main-table entries (2-literal pairs) whose combined
- * prefix length is 'total_cw_len', writing into
+ * Fill all compound litlen main-table entries (2-literal pairs and whole
+ * matches) whose combined prefix length is 'total_cw_len', writing into
  * 'totals[0 .. (1 << total_cw_len) - 1]' and 'steps[0 .. (1 << total_cw_len) - 1]'.
  *
  * When this is called, the active table already contains all single-symbol
- * entries for codewords of length <= total_cw_len, and 'short_lits' and 'cs'
- * already record every eligible literal of length < total_cw_len.
+ * entries for codewords of length <= total_cw_len, and 'short_lits', 'cs', and
+ * 'offset_syms' already record every eligible literal, short match run, and
+ * short offset symbol of length < total_cw_len.
  */
 static NOINLINE ATTRIBUTES void
 ADD_SUFFIX(fill_compound_litlen_entries)(
@@ -87,6 +88,7 @@ ADD_SUFFIX(fill_compound_litlen_entries)(
 		struct litlen_step * restrict steps,
 		const u32 * restrict short_lits,
 		const struct litlen_compound_syms * restrict cs,
+		const struct offset_short_syms * restrict offset_syms,
 		unsigned total_cw_len)
 {
 	const unsigned min_lit_cw_len = cs->min_lit_cw_len;
@@ -137,6 +139,61 @@ ADD_SUFFIX(fill_compound_litlen_entries)(
 			}
 		}
 	}
+
+	/*
+	 * Generate single-lookup whole-match entries by combining each recorded
+	 * short run (length + extra_val, length in 3..WHOLE_MATCH_MAX_LEN) with
+	 * every offset symbol whose codeword length 'rest = total_cw_len -
+	 * run.bits' and whose offset_base >= WHOLE_MATCH_MIN_DIST.
+	 *
+	 * Offset symbols within each length bucket are sorted by ascending sym
+	 * (and hence non-decreasing offset_base), so walk backwards and stop as
+	 * soon as offset_base < WHOLE_MATCH_MIN_DIST.
+	 */
+	if (offset_syms != NULL &&
+	    total_cw_len >= cs->min_run_bits + offset_syms->min_cw_len) {
+		unsigned r;
+
+		for (r = 0; r < cs->num_runs; r++) {
+			unsigned run_bits = cs->runs[r].bits;
+			unsigned rest, s, i;
+			u16 run_word;
+			u8 run_bytes;
+
+			if (run_bits >= total_cw_len)
+				continue;
+			rest = total_cw_len - run_bits;
+			ASSERT(rest < LITLEN_TABLEBITS);
+			s = offset_syms->start[rest];
+			i = offset_syms->end[rest];
+			if (i <= s)
+				continue;
+			run_word = cs->runs[r].word;
+			run_bytes = cs->runs[r].bytes;
+			do {
+				u32 off_res = offset_decode_results[
+					offset_syms->sym[--i]];
+				u32 off_base = off_res >> 16;
+				u32 off_extra;
+				unsigned at;
+
+				if (off_base < WHOLE_MATCH_MIN_DIST)
+					break;
+				off_extra = off_res & 0xFF;
+				at = run_word |
+				     ((unsigned)offset_syms->cw[i] << run_bits);
+				totals[at] = (u8)(total_cw_len + off_extra);
+				steps[at] = (struct litlen_step){
+					.low    = (u16)BITMASK(off_extra),
+					.base   = (u16)off_base,
+					.before = (u8)total_cw_len,
+					.count  = 0,
+					.run    = run_bytes,
+					.aux    = run_bytes,
+				};
+			} while (i > s);
+		}
+	}
 }
 
 /*
@@ -147,6 +204,11 @@ ADD_SUFFIX(fill_compound_litlen_entries)(
  * until all @lens have been consumed.  All lengths are assumed to be <=
  * @max_codeword_len but are otherwise untrusted; returns %false if they do not
  * form a valid Huffman code.
+ *
+ * If @offset_syms != NULL (when building the offset decode table for a block
+ * that may use whole-match entries), also record all offset symbols whose
+ * codeword length is < LITLEN_TABLEBITS in @offset_syms, grouped by length
+ * and ordered by ascending symbol value.
  */
 static ATTRIBUTES bool
 ADD_SUFFIX(build_decode_table)(u32 decode_table[],
@@ -155,7 +217,8 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			       const u32 decode_results[],
 			       const unsigned table_bits,
 			       unsigned max_codeword_len,
-			       u16 *sorted_syms)
+			       u16 *sorted_syms,
+			       struct offset_short_syms *offset_syms)
 {
 	union {
 		u16 c[4];
@@ -173,6 +236,18 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 	unsigned subtable_prefix; /* codeword prefix of current subtable */
 	unsigned subtable_start;  /* start index of current subtable */
 	unsigned subtable_bits;   /* log2 of current subtable length */
+	unsigned num_short_offs = 0;
+
+	if (offset_syms != NULL) {
+		/*
+		 * Initialize empty so that an incomplete offset code (0 or 1
+		 * symbol, which returns early below) simply produces no
+		 * whole-match entries and decodes via offset_decode_table.
+		 */
+		memset(offset_syms->start, 0, sizeof(offset_syms->start));
+		memset(offset_syms->end, 0, sizeof(offset_syms->end));
+		offset_syms->min_cw_len = LITLEN_TABLEBITS;
+	}
 
 	/*
 	 * Count how many codewords have each length, including 0.
@@ -351,6 +426,9 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		len++;
 	cur_table_end = 1U << len;
 	while (len <= table_bits) {
+		if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+			offset_syms->start[len] = (u8)num_short_offs;
+
 		do {
 			unsigned bit;
 			u32 entry;
@@ -358,8 +436,20 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			sym = *sorted_syms++;
 			entry = make_decode_table_entry(decode_results, sym, len);
 			decode_table[codeword] = entry;
+			if (offset_syms != NULL && len < LITLEN_TABLEBITS) {
+				ASSERT(num_short_offs < DEFLATE_NUM_OFFSET_SYMS);
+				offset_syms->sym[num_short_offs] = (u8)sym;
+				offset_syms->cw[num_short_offs] = (u16)codeword;
+				num_short_offs++;
+				if ((decode_results[sym] >> 16) >=
+				    WHOLE_MATCH_MIN_DIST &&
+				    len < offset_syms->min_cw_len)
+					offset_syms->min_cw_len = (u8)len;
+			}
 
 			if (codeword == cur_table_end - 1) {
+				if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+					offset_syms->end[len] = (u8)num_short_offs;
 				for (; len < table_bits; len++) {
 					memcpy(&decode_table[cur_table_end],
 					       decode_table,
@@ -381,6 +471,9 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			codeword |= bit;
 		} while (--count);
 
+		if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+			offset_syms->end[len] = (u8)num_short_offs;
+
 		for (;;) {
 			if (++len <= table_bits) {
 				memcpy(&decode_table[cur_table_end],
@@ -394,10 +487,20 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		}
 	}
 
-	/* Process codewords with len > table_bits.  These require subtables. */
+	/*
+	 * Process codewords with len > table_bits.  These require subtables.
+	 *
+	 * Continue capturing offset_syms while len < LITLEN_TABLEBITS: since
+	 * OFFSET_TABLEBITS (8) < LITLEN_TABLEBITS (11 or 12), 9..11-bit offset
+	 * codewords live in offset subtables yet can still pair with 1..3-bit
+	 * length runs into single-lookup whole-match entries in the litlen
+	 * main table.
+	 */
 	cur_table_end = 1U << table_bits;
 	subtable_prefix = -1;
 	subtable_start = 0;
+	if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+		offset_syms->start[len] = (u8)num_short_offs;
 	for (;;) {
 		u32 entry;
 		unsigned i;
@@ -439,7 +542,18 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 				(subtable_bits << 8) | table_bits;
 		}
 
-		entry = make_decode_table_entry(decode_results, *sorted_syms++,
+		sym = *sorted_syms++;
+		if (offset_syms != NULL && len < LITLEN_TABLEBITS) {
+			ASSERT(num_short_offs < DEFLATE_NUM_OFFSET_SYMS);
+			offset_syms->sym[num_short_offs] = (u8)sym;
+			offset_syms->cw[num_short_offs] = (u16)codeword;
+			num_short_offs++;
+			if ((decode_results[sym] >> 16) >=
+			    WHOLE_MATCH_MIN_DIST &&
+			    len < offset_syms->min_cw_len)
+				offset_syms->min_cw_len = (u8)len;
+		}
+		entry = make_decode_table_entry(decode_results, sym,
 						len - table_bits);
 		i = subtable_start + (codeword >> table_bits);
 		stride = 1U << (len - table_bits);
@@ -448,20 +562,30 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			i += stride;
 		} while (i < cur_table_end);
 
-		if (codeword == (1U << len) - 1)
+		if (codeword == (1U << len) - 1) {
+			if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+				offset_syms->end[len] = (u8)num_short_offs;
 			return true;
+		}
 		bit = 1U << bsr32(codeword ^ ((1U << len) - 1));
 		codeword &= bit - 1;
 		codeword |= bit;
 		count--;
-		while (count == 0)
-			count = len_counts[++len];
+		if (count == 0) {
+			if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+				offset_syms->end[len] = (u8)num_short_offs;
+			do {
+				count = len_counts[++len];
+			} while (count == 0);
+			if (offset_syms != NULL && len < LITLEN_TABLEBITS)
+				offset_syms->start[len] = (u8)num_short_offs;
+		}
 	}
 }
 
 /*
  * Build a single-symbol SoA main-table entry (literal, EOB, or split length).
- * Compound entries (2-literal pairs) are overlaid later by
+ * Compound entries (2-literal pairs and whole matches) are overlaid later by
  * fill_compound_litlen_entries() during incremental table doubling.
  */
 static forceinline void
@@ -520,7 +644,8 @@ ADD_SUFFIX(build_precode_decode_table)(struct libdeflate_decompressor *d)
 					      precode_decode_results,
 					      PRECODE_TABLEBITS,
 					      DEFLATE_MAX_PRE_CODEWORD_LEN,
-					      d->sorted_syms);
+					      d->sorted_syms,
+					      NULL);
 }
 
 /*
@@ -528,22 +653,27 @@ ADD_SUFFIX(build_precode_decode_table)(struct libdeflate_decompressor *d)
  * literal/length code.
  *
  * Main-table entries are filled using incremental table doubling (as in
- * build_decode_table()).  When @allow_compound is true, 2-literal compound
- * entries are piggybacked onto the same doubling pass: once the active table
- * has size 2^L and all single-symbol codewords of length <= L have been
- * written, fill_compound_litlen_entries() overwrites the replicated
- * single-literal entries at '(cw2 << len1) | cw1' for every pair with
- * 'len1 + len2 == L'.  Later doublings up to 2^table_bits then replicate the
- * compound entries for free, and prefix-freeness guarantees no collisions.
+ * build_decode_table()).  When @allow_compound is true, 2-literal and
+ * whole-match compound entries are piggybacked onto the same doubling pass:
+ * once the active table has size 2^L and all single-symbol codewords of
+ * length <= L have been written, fill_compound_litlen_entries() overwrites the
+ * replicated single-symbol entries at '(cw2 << len1) | cw1' (for 2-literal
+ * pairs) and 'run_word | (off_cw << run_bits)' (for whole matches) whose
+ * combined prefix length is L.  Later doublings up to 2^table_bits then
+ * replicate the compound entries for free, and prefix-freeness of both Huffman
+ * codes guarantees no collisions.
  *
  * All lengths in d->u.l.lens[] are consumed before writing to d->u.fast (which
  * aliases d->u.l.lens[]).  Returns %false if the lengths do not form a valid
  * Huffman code.
  */
 static ATTRIBUTES bool
-ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
-				      unsigned num_litlen_syms,
-				      bool allow_compound)
+ADD_SUFFIX(build_litlen_decode_table)(
+		struct libdeflate_decompressor *d,
+		unsigned num_litlen_syms,
+		bool is_dynamic,
+		bool allow_compound,
+		const struct offset_short_syms *offset_syms)
 {
 	const u8 * const lens = d->u.l.lens;
 	u8 * const totals = d->u.fast.totals;
@@ -575,6 +705,7 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 	unsigned num_short_lits = 0;
 	unsigned min_compound_cw_len = LITLEN_TABLEBITS + 1;
 	unsigned max_short_lit_cw_len = 0;
+	unsigned max_run_bits = 0;
 
 	STATIC_ASSERT((BITBUF_NBITS >= 64 && LITLEN_TABLEBITS == 12) ||
 		      (BITBUF_NBITS < 64 && LITLEN_TABLEBITS == 11));
@@ -587,20 +718,29 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 	STATIC_ASSERT(WHOLE_MATCH_MAX_BITS < LITLEN_TOTAL_EXCEPTIONAL);
 
 	/*
-	 * Use the EOB codeword length (lens[256]) to estimate block size so
-	 * small blocks inside larger streams don't pay to build a full 12-bit
-	 * compound table.  Never cap below LITLEN_MIN_TABLEBITS (9), in case
-	 * an encoder assigns an artificially short EOB codeword (and because
-	 * LITLEN_SUBTABLE_ENOUGH assumes table_bits >= 9 whenever subtables
-	 * are needed).
+	 * For dynamic blocks, use the EOB codeword length (lens[256]) to
+	 * estimate block size so small blocks inside larger streams don't pay
+	 * to build a full 12-bit compound table.  Never cap below
+	 * LITLEN_MIN_TABLEBITS (9), in case an encoder assigns an artificially
+	 * short EOB codeword (and because LITLEN_SUBTABLE_ENOUGH assumes
+	 * table_bits >= 9 whenever subtables are needed).
 	 */
-	if (eob_len < COMPOUND_LITLEN_MIN_EOB_LEN)
-		allow_compound = false;
-	max_table_bits = MAX((unsigned)LITLEN_MIN_TABLEBITS, eob_len + 1U);
-	max_table_bits = MIN(max_table_bits,
-			     allow_compound ?
-			     (unsigned)LITLEN_TABLEBITS :
-			     (unsigned)LITLEN_SMALL_TABLEBITS);
+	if (is_dynamic) {
+		if (eob_len < COMPOUND_LITLEN_MIN_EOB_LEN)
+			allow_compound = false;
+		max_table_bits = MAX((unsigned)LITLEN_MIN_TABLEBITS,
+				     eob_len + 1U);
+		max_table_bits = MIN(max_table_bits,
+				     allow_compound ?
+				     (unsigned)LITLEN_TABLEBITS :
+				     (unsigned)LITLEN_SMALL_TABLEBITS);
+	} else {
+		max_table_bits = allow_compound ?
+				 (unsigned)LITLEN_TABLEBITS :
+				 (unsigned)LITLEN_SMALL_TABLEBITS;
+	}
+	if (!allow_compound)
+		offset_syms = NULL;
 
 	/* Count how many codewords have each length, including 0. */
 	memset(part_counts, 0, sizeof(part_counts));
@@ -694,72 +834,167 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 	if (allow_compound) {
 		/*
 		 * Pre-scan codeword lengths to check whether any 2-literal
-		 * pair fits within 'table_bits', shrink 'table_bits' to
-		 * max(max_codeword_len, longest_pair) to avoid unnecessary
-		 * table doublings, and compute the maximum length that needs
-		 * to be recorded during main-table filling.
+		 * pair or whole match fits within 'table_bits', shrink
+		 * 'table_bits' to max(max_codeword_len, longest_compound) to
+		 * avoid unnecessary table doublings, and compute the maximum
+		 * lengths that need to be recorded during main-table filling.
 		 */
 		unsigned sym_idx = 0;
 		unsigned max_l = MIN(max_codeword_len, table_bits - 1);
 		u32 lit_cw_len_mask = 0;
+		u32 run_bits_mask = 0;
+		u32 off_cw_len_mask = 0;
 		unsigned min_lit_cw_len = LITLEN_TABLEBITS + 1;
+		unsigned min_run_bits = LITLEN_TABLEBITS + 1;
+		unsigned min_off_cw_len = offset_syms != NULL ?
+					  offset_syms->min_cw_len :
+					  LITLEN_TABLEBITS;
 		unsigned l;
+		bool have_lits, have_runs;
+
+		if (offset_syms != NULL && min_off_cw_len < table_bits) {
+			/*
+			 * Each bucket is sorted by ascending symbol value, so
+			 * checking only the last entry (e - 1) tests whether
+			 * any offset in bucket 'l' has offset_base >=
+			 * WHOLE_MATCH_MIN_DIST.
+			 */
+			for (l = min_off_cw_len; l < table_bits; l++) {
+				unsigned e = offset_syms->end[l];
+
+				if (e > offset_syms->start[l] &&
+				    (offset_decode_results[
+					offset_syms->sym[e - 1]] >> 16) >=
+				    WHOLE_MATCH_MIN_DIST)
+					off_cw_len_mask |= 1U << l;
+			}
+		}
 
 		for (l = len; l <= max_l; l++) {
 			unsigned c = len_counts[l];
 
 			if (c != 0) {
+				unsigned e = sym_idx + c;
+
 				if (sorted_syms[sym_idx] < DEFLATE_NUM_LITERALS)
 					lit_cw_len_mask |= 1U << l;
-				sym_idx += c;
+				if (off_cw_len_mask != 0 &&
+				    l + min_off_cw_len <= table_bits) {
+					unsigned j;
+
+					/*
+					 * sorted_syms[] is sorted ascending
+					 * within each length bucket, so walk
+					 * backwards to visit only length
+					 * symbols without scanning literals.
+					 */
+					for (j = e; j > sym_idx; j--) {
+						unsigned s = sorted_syms[j - 1];
+						u32 res;
+						unsigned rb;
+
+						if (s < DEFLATE_FIRST_LEN_SYM)
+							break;
+						res = litlen_decode_results[s];
+						if ((res >> 16) >
+						    WHOLE_MATCH_MAX_LEN)
+							continue;
+						rb = l + (res & 0xFF);
+						if (rb + min_off_cw_len <=
+						    table_bits)
+							run_bits_mask |= 1U << rb;
+					}
+				}
+				sym_idx = e;
 			}
 		}
 		if (lit_cw_len_mask != 0)
 			min_lit_cw_len = bsf32(lit_cw_len_mask);
+		if (run_bits_mask != 0)
+			min_run_bits = bsf32(run_bits_mask);
 
-		if (lit_cw_len_mask != 0 && 2 * min_lit_cw_len <= table_bits) {
+		have_lits = (lit_cw_len_mask != 0 &&
+			     2 * min_lit_cw_len <= table_bits);
+		have_runs = (run_bits_mask != 0);
+
+		if (have_lits || have_runs) {
 			if (max_codeword_len < table_bits) {
 				/*
 				 * Shrink 'table_bits' to
-				 * max(max_codeword_len, longest_pair) to avoid
-				 * unnecessary table doublings.  Because
+				 * max(max_codeword_len, longest_compound) to
+				 * avoid unnecessary table doublings.  Because
 				 * max_codeword_len < table_bits, no subtables
 				 * will be needed even if 'table_bits' shrinks
 				 * below LITLEN_MIN_TABLEBITS.
 				 */
 				unsigned min_table_bits = max_codeword_len;
-				u32 m = lit_cw_len_mask;
 
-				do {
-					unsigned l1 = bsf32(m);
-					u32 pm;
+				if (have_lits) {
+					u32 m = lit_cw_len_mask;
 
-					if (l1 + min_lit_cw_len > table_bits)
-						break;
-					pm = lit_cw_len_mask &
-					     ((2U << (table_bits - l1)) - 1);
-					ASSERT(pm != 0);
-					min_table_bits = MAX(min_table_bits,
-							     l1 + bsr32(pm));
-					m &= m - 1;
-				} while (m != 0);
+					do {
+						unsigned l1 = bsf32(m);
+						u32 pm;
+
+						if (l1 + min_lit_cw_len >
+						    table_bits)
+							break;
+						pm = lit_cw_len_mask &
+						     ((2U << (table_bits - l1)) - 1);
+						ASSERT(pm != 0);
+						min_table_bits = MAX(
+							min_table_bits,
+							l1 + bsr32(pm));
+						m &= m - 1;
+					} while (m != 0);
+				}
+				if (have_runs) {
+					u32 m = run_bits_mask;
+
+					do {
+						unsigned rb = bsf32(m);
+						u32 pm = off_cw_len_mask &
+							 ((2U << (table_bits - rb)) - 1);
+
+						ASSERT(pm != 0);
+						min_table_bits = MAX(
+							min_table_bits,
+							rb + bsr32(pm));
+						m &= m - 1;
+					} while (m != 0);
+				}
 				table_bits = min_table_bits;
 			}
-			min_compound_cw_len = 2 * min_lit_cw_len;
-			max_short_lit_cw_len = table_bits - min_lit_cw_len;
-			/*
-			 * Alias short_lits[] to d->u.fast.subtables[], which
-			 * is unused until main-table building finishes and
-			 * holds >= 256 u32 entries.
-			 */
-			short_lits = subtables;
-			cs.min_lit_cw_len = min_lit_cw_len;
+			min_compound_cw_len = MIN(
+				have_lits ? 2 * min_lit_cw_len :
+					    (unsigned)LITLEN_TABLEBITS + 1,
+				have_runs ? min_run_bits + min_off_cw_len :
+					    (unsigned)LITLEN_TABLEBITS + 1);
+			if (have_lits) {
+				max_short_lit_cw_len = table_bits - min_lit_cw_len;
+				/*
+				 * Alias short_lits[] to d->u.fast.subtables[],
+				 * which is unused until main-table building
+				 * finishes and holds >= 256 u32 entries.
+				 */
+				short_lits = subtables;
+			}
+			if (have_runs)
+				max_run_bits = table_bits - min_off_cw_len;
+			else
+				offset_syms = NULL;
+			cs.num_runs = 0;
+			cs.min_lit_cw_len = have_lits ? min_lit_cw_len :
+					    LITLEN_TABLEBITS + 1;
+			cs.min_run_bits = have_runs ? min_run_bits :
+					  LITLEN_TABLEBITS + 1;
 			memset(cs.lit_start, 0, sizeof(cs.lit_start));
 			memset(cs.lit_end, 0, sizeof(cs.lit_end));
 		} else {
 			table_bits = MIN(MIN(table_bits,
 					     (unsigned)LITLEN_SMALL_TABLEBITS),
 					 max_codeword_len);
+			offset_syms = NULL;
 		}
 	} else {
 		table_bits = MIN(table_bits, max_codeword_len);
@@ -785,6 +1020,45 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 				ASSERT(num_short_lits < DEFLATE_NUM_LITERALS);
 				short_lits[num_short_lits++] =
 					MAKE_SHORT_LIT(sym, codeword);
+			} else if (len <= max_run_bits &&
+				   sym >= DEFLATE_FIRST_LEN_SYM) {
+				/*
+				 * Record each concrete short run (length
+				 * 3..WHOLE_MATCH_MAX_LEN) whose combined
+				 * length + extra bits can pair with an offset
+				 * codeword in 'table_bits'.  Because every
+				 * offset codeword has length >= 1, 'len <= rb
+				 * < total_cw_len', so all runs needed at level
+				 * 'total_cw_len' are recorded before
+				 * fill_compound_litlen_entries() runs.
+				 */
+				u32 res = litlen_decode_results[sym];
+				u32 base = res >> 16;
+
+				if (base <= WHOLE_MATCH_MAX_LEN) {
+					u32 extra_bits = res & 0xFF;
+					u32 rb = len + extra_bits;
+
+					if (rb <= max_run_bits) {
+						u32 ev;
+
+						for (ev = 0;
+						     ev < (1U << extra_bits);
+						     ev++) {
+							u32 rbytes = base + ev;
+
+							if (rbytes > WHOLE_MATCH_MAX_LEN)
+								break;
+							ASSERT(cs.num_runs < MAX_WHOLE_RUNS);
+							cs.runs[cs.num_runs++] =
+								(struct whole_run){
+									.word  = (u16)(codeword | (ev << len)),
+									.bits  = (u8)rb,
+									.bytes = (u8)rbytes,
+								};
+						}
+					}
+				}
 			}
 
 			if (codeword == cur_table_end - 1) {
@@ -793,7 +1067,7 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 				if (len >= min_compound_cw_len)
 					ADD_SUFFIX(fill_compound_litlen_entries)(
 						totals, steps, short_lits,
-						&cs, len);
+						&cs, offset_syms, len);
 				for (; len < table_bits; len++) {
 					memcpy(&totals[cur_table_end], totals,
 					       cur_table_end * sizeof(totals[0]));
@@ -803,7 +1077,7 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 					if (len + 1 >= min_compound_cw_len)
 						ADD_SUFFIX(fill_compound_litlen_entries)(
 							totals, steps, short_lits,
-							&cs, len + 1);
+							&cs, offset_syms, len + 1);
 				}
 				return true;
 			}
@@ -816,7 +1090,8 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 			cs.lit_end[len] = (u16)num_short_lits;
 		if (len >= min_compound_cw_len)
 			ADD_SUFFIX(fill_compound_litlen_entries)(
-				totals, steps, short_lits, &cs, len);
+				totals, steps, short_lits,
+				&cs, offset_syms, len);
 
 		/*
 		 * Advance to the next non-empty codeword length, doubling the
@@ -838,7 +1113,8 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 				break;
 			if (len <= table_bits && len >= min_compound_cw_len)
 				ADD_SUFFIX(fill_compound_litlen_entries)(
-					totals, steps, short_lits, &cs, len);
+					totals, steps, short_lits,
+					&cs, offset_syms, len);
 		}
 	}
 
@@ -904,7 +1180,8 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 static ATTRIBUTES bool
 ADD_SUFFIX(build_offset_decode_table)(struct libdeflate_decompressor *d,
 				      unsigned num_litlen_syms,
-				      unsigned num_offset_syms)
+				      unsigned num_offset_syms,
+				      struct offset_short_syms *offset_syms)
 {
 	STATIC_ASSERT(OFFSET_TABLEBITS == 8 && OFFSET_ENOUGH == 402);
 	STATIC_ASSERT(ARRAY_LEN(offset_decode_results) ==
@@ -917,7 +1194,8 @@ ADD_SUFFIX(build_offset_decode_table)(struct libdeflate_decompressor *d,
 					      offset_decode_results,
 					      OFFSET_TABLEBITS,
 					      DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-					      d->sorted_syms);
+					      d->sorted_syms,
+					      offset_syms);
 }
 
 /*
@@ -1380,7 +1658,7 @@ next_block:
 		STATIC_ASSERT(DEFLATE_NUM_PRECODE_SYMS == 4 + BITMASK(4));
 		num_explicit_precode_lens = 4 + ((bitbuf >> 13) & BITMASK(4));
 
-		d->static_codes_loaded = false;
+		d->static_codes_state = STATIC_CODES_NONE;
 
 		/*
 		 * Read the precode codeword lengths (up to 19 * 3 == 57 bits).
@@ -1584,10 +1862,25 @@ next_block:
 		bitbuf >>= 3; /* for BTYPE and BFINAL */
 		bitsleft -= 3;
 
-		if (d->static_codes_loaded)
-			goto have_decode_tables;
+		{
+			bool want_compound =
+				in_next < in_fastloop_end &&
+				out_end - out_next >= COMPOUND_LITLEN_MIN_OUT_BYTES;
+			u8 want_state = want_compound ?
+					STATIC_CODES_COMPOUND :
+					STATIC_CODES_SMALL;
 
-		d->static_codes_loaded = true;
+			/*
+			 * Reuse cached static tables if they are at least as
+			 * capable as requested (compound tables also work in
+			 * the generic loop for small blocks).  Setting
+			 * static_codes_state before building is safe because
+			 * the hardcoded static codeword lengths always succeed.
+			 */
+			if (d->static_codes_state >= want_state)
+				goto have_decode_tables;
+			d->static_codes_state = want_state;
+		}
 
 		STATIC_ASSERT(DEFLATE_NUM_LITLEN_SYMS == 288);
 		STATIC_ASSERT(DEFLATE_NUM_OFFSET_SYMS == 32);
@@ -1608,15 +1901,35 @@ next_block:
 		num_offset_syms = 32;
 	}
 
-	/* Decompressing a Huffman block (either dynamic or static) */
-	STATIC_ASSERT(COMPOUND_LITLEN_MIN_OUT_BYTES >
-		      FASTLOOP_MAX_BYTES_WRITTEN);
-	SAFETY_CHECK(ADD_SUFFIX(build_offset_decode_table)(
-			d, num_litlen_syms, num_offset_syms));
-	SAFETY_CHECK(ADD_SUFFIX(build_litlen_decode_table)(
-			d, num_litlen_syms,
+	/*
+	 * Decompressing a Huffman block (either dynamic or static).
+	 *
+	 * Check the dynamic-block EOB-length gate here too so we skip
+	 * capturing short offsets in build_offset_decode_table() when compound
+	 * entries won't be built.  Static blocks skip the EOB gate because
+	 * their EOB codeword is 7 bits, yet 7-bit length + 5-bit offset still
+	 * fits in LITLEN_TABLEBITS (12) on 64-bit platforms.
+	 */
+	{
+		bool is_dynamic =
+			(block_type == DEFLATE_BLOCKTYPE_DYNAMIC_HUFFMAN);
+		bool allow_compound =
 			in_next < in_fastloop_end &&
-			out_end - out_next >= COMPOUND_LITLEN_MIN_OUT_BYTES));
+			out_end - out_next >= COMPOUND_LITLEN_MIN_OUT_BYTES &&
+			(!is_dynamic ||
+			 d->u.l.lens[DEFLATE_END_OF_BLOCK] >=
+			 COMPOUND_LITLEN_MIN_EOB_LEN);
+		struct offset_short_syms offset_syms;
+
+		STATIC_ASSERT(COMPOUND_LITLEN_MIN_OUT_BYTES >
+			      FASTLOOP_MAX_BYTES_WRITTEN);
+		SAFETY_CHECK(ADD_SUFFIX(build_offset_decode_table)(
+				d, num_litlen_syms, num_offset_syms,
+				allow_compound ? &offset_syms : NULL));
+		SAFETY_CHECK(ADD_SUFFIX(build_litlen_decode_table)(
+				d, num_litlen_syms, is_dynamic, allow_compound,
+				allow_compound ? &offset_syms : NULL));
+	}
 have_decode_tables:
 	litlen_tablemask = ((u32)1 << d->litlen_tablebits) - 1;
 

@@ -542,7 +542,9 @@ do {									\
  * WHOLE_MATCH_MAX_LEN guarantees that the 16-byte load in WHOLE_STEP() never
  * overlaps the preceding 2-byte store at out_next, never self-overlaps, and
  * never reads uninitialized bytes past out_next.  This avoids store-to-load
- * forwarding stalls and keeps MemorySanitizer clean.
+ * forwarding stalls and keeps MemorySanitizer clean.  Filtering per offset
+ * symbol (offset_base >= WHOLE_MATCH_MIN_DIST) avoids expanding extra offset
+ * bits, so offset symbol 7 (distances 13..16) remains a split match.
  *
  * For literal entries, WHOLE_STEP() computes a dummy offset using the same
  * expression as whole matches: 'base + ((saved_bitbuf >> before) & low)'.
@@ -558,6 +560,8 @@ do {									\
 #define WHOLE_MATCH_MIN_DIST		WHOLE_MATCH_MAX_LEN
 #define WHOLE_MATCH_MAX_BITS		(LITLEN_TABLEBITS + \
 					 DEFLATE_MAX_EXTRA_OFFSET_BITS)
+#define MAX_WHOLE_RUNS			(WHOLE_MATCH_MAX_LEN - \
+					 DEFLATE_MIN_MATCH_LEN + 1)
 #define LITERAL_DUMMY_OFFSET		128
 #define LITERAL_BEFORE			(BITBUF_NBITS - 1)
 
@@ -601,6 +605,34 @@ struct litlen_step {
 	u8  count;
 	u8  run;
 	u8  aux;
+};
+
+/*
+ * Short offset codewords (< LITLEN_TABLEBITS bits) captured by
+ * build_offset_decode_table() so build_litlen_decode_table() can fuse
+ * (length + length_extra, offset) into single-lookup whole-match entries.
+ *
+ * Within each codeword-length bucket [start[len], end[len]), symbols are
+ * ordered by ascending symbol value (and hence non-decreasing offset_base).
+ * 'min_cw_len' is the shortest codeword length among symbols with
+ * offset_base >= WHOLE_MATCH_MIN_DIST (or LITLEN_TABLEBITS if none).
+ */
+struct offset_short_syms {
+	u8  start[LITLEN_TABLEBITS];
+	u8  end[LITLEN_TABLEBITS];
+	u8  sym[DEFLATE_NUM_OFFSET_SYMS];
+	u16 cw[DEFLATE_NUM_OFFSET_SYMS];
+	u8  min_cw_len;
+};
+
+/*
+ * Concrete short match run (length 3..WHOLE_MATCH_MAX_LEN) recorded while
+ * building the litlen main table, for fusion with short offset codewords.
+ */
+struct whole_run {
+	u16 word;    /* bit-reversed len codeword | (extra_val << len_cw_bits) */
+	u8  bits;    /* len_cw_bits + len_extra_bits */
+	u8  bytes;   /* match length in 3..WHOLE_MATCH_MAX_LEN */
 };
 
 /*
@@ -674,12 +706,15 @@ static const u32 precode_decode_results[] = {
 
 /*
  * Temporary state used by build_litlen_decode_table() when generating compound
- * (2-literal) entries in the litlen main table.
+ * (2-literal and whole-match) entries in the litlen main table.
  */
 struct litlen_compound_syms {
 	u16 lit_start[LITLEN_TABLEBITS];
 	u16 lit_end[LITLEN_TABLEBITS];
+	struct whole_run runs[MAX_WHOLE_RUNS];
+	unsigned num_runs;
 	unsigned min_lit_cw_len;
+	unsigned min_run_bits;
 };
 
 /*
@@ -870,6 +905,18 @@ static const u32 offset_decode_results[] = {
  * tables for the static codes to be reused whenever two static Huffman blocks
  * are decoded without an intervening dynamic block, even across streams.
  */
+/*
+ * Cached state of the static Huffman decode tables in 'd'.  Ordered so that
+ * 'd->static_codes_state >= want_state' can be checked directly: a cached
+ * compound table (STATIC_CODES_COMPOUND) is valid for smaller static blocks
+ * too, whereas STATIC_CODES_SMALL is rebuilt if a large static block arrives.
+ */
+enum static_codes_state {
+	STATIC_CODES_NONE = 0,
+	STATIC_CODES_SMALL,
+	STATIC_CODES_COMPOUND,
+};
+
 struct libdeflate_decompressor {
 
 	/*
@@ -908,7 +955,7 @@ struct libdeflate_decompressor {
 	/* used only during build_decode_table() / build_litlen_decode_table() */
 	u16 sorted_syms[DEFLATE_MAX_NUM_SYMS];
 
-	bool static_codes_loaded;
+	u8 static_codes_state;
 	unsigned litlen_tablebits;
 
 	/* The free() function for this struct, chosen at allocation time */
@@ -1067,7 +1114,7 @@ libdeflate_alloc_decompressor_ex(const struct libdeflate_options *options)
 	 * Note that only certain parts of the decompressor actually must be
 	 * initialized here:
 	 *
-	 * - 'static_codes_loaded' must be initialized to false.
+	 * - 'static_codes_state' must be initialized to STATIC_CODES_NONE (0).
 	 *
 	 * - The first half of the main portion of each decode table must be
 	 *   initialized to any value, to avoid reading from uninitialized
