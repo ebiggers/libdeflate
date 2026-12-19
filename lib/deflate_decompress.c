@@ -379,6 +379,13 @@ do {									\
  */
 #define COMPOUND_LITLEN_MIN_OUT_BYTES	8192
 
+/*
+ * Minimum end-of-block (EOB) codeword length required in a dynamic Huffman
+ * block before generating compound litlen entries.  Since EOB occurs once per
+ * block, its codeword length approximates log2(block_symbols).
+ */
+#define COMPOUND_LITLEN_MIN_EOB_LEN	10
+
 /*****************************************************************************
  *                              Huffman decoding                             *
  *****************************************************************************/

@@ -217,8 +217,8 @@ ADD_SUFFIX(fill_compound_litlen_entries)(u32 * restrict decode_table,
  *	make the final decode table entries using make_decode_table_entry().
  * @table_bits
  *	The log base-2 of the number of main table entries to use, or the
- *	maximum value if @table_bits_ret != NULL.  Must be LITLEN_TABLEBITS if
- *	@allow_compound is true, or <= LITLEN_SMALL_TABLEBITS if
+ *	maximum value if @table_bits_ret != NULL.  Must be <= LITLEN_TABLEBITS
+ *	if @allow_compound is true, or <= LITLEN_SMALL_TABLEBITS if
  *	@table_bits_ret != NULL and @allow_compound is false.
  * @max_codeword_len
  *	The maximum allowed codeword length for this Huffman code.
@@ -229,9 +229,9 @@ ADD_SUFFIX(fill_compound_litlen_entries)(u32 * restrict decode_table,
  *	If non-NULL, indicates the litlen decode table: dynamic table_bits is
  *	enabled, and the actual table_bits value is returned here.  When
  *	compound entries are generated, this is
- *	min(LITLEN_TABLEBITS, max(max_codeword_len, longest_pair)), where
+ *	min(@table_bits, max(max_codeword_len, longest_pair)), where
  *	longest_pair is the length of the longest (lit, lit) or fused
- *	(lit, len) codeword pair <= LITLEN_TABLEBITS; otherwise this is
+ *	(lit, len) codeword pair <= @table_bits; otherwise this is
  *	min(@table_bits, LITLEN_SMALL_TABLEBITS, max_codeword_len).
  * @allow_compound
  *	If true (only allowed when @table_bits_ret != NULL), also generate
@@ -502,7 +502,7 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		if (allow_compound) {
 			/*
 			 * Pre-scan the symbol lengths to check whether any
-			 * compound entries fit in LITLEN_TABLEBITS bits,
+			 * compound entries fit in 'table_bits' bits,
 			 * choose the final 'table_bits', and find the maximum
 			 * codeword lengths that need to be saved.
 			 *
@@ -523,7 +523,7 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			unsigned min_second_cw_len;
 			unsigned l;
 
-			ASSERT(table_bits == LITLEN_TABLEBITS);
+			ASSERT(table_bits <= LITLEN_TABLEBITS);
 			for (l = len; l <= max_l; l++) {
 				unsigned c = len_counts[l];
 
@@ -637,7 +637,8 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 				 * capped at LITLEN_SMALL_TABLEBITS to save
 				 * build time and L1d cache footprint.
 				 */
-				table_bits = MIN(LITLEN_SMALL_TABLEBITS,
+				table_bits = MIN(MIN(table_bits,
+						     LITLEN_SMALL_TABLEBITS),
 						 max_codeword_len);
 			}
 		} else {
@@ -884,6 +885,9 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 				      unsigned num_litlen_syms,
 				      bool allow_compound)
 {
+	unsigned eob_len = d->u.l.lens[DEFLATE_END_OF_BLOCK];
+	unsigned max_table_bits;
+
 	/* When you change TABLEBITS, you must change ENOUGH, and vice versa! */
 	STATIC_ASSERT(LITLEN_TABLEBITS == 12 && LITLEN_ENOUGH == 4382);
 	STATIC_ASSERT(LITLEN_SMALL_TABLEBITS == 11 && 2342 <= LITLEN_ENOUGH);
@@ -907,13 +911,26 @@ ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
 	STATIC_ASSERT((DEFLATE_MAX_LITLEN_CODEWORD_LEN << 8) <
 		      HUFFDEC_DOUBLE_LITERAL);
 
+	/*
+	 * The EOB symbol occurs once per block, so its codeword length
+	 * approximates log2(block_symbols).  Use it to cap the litlen main
+	 * table size and gate compound entries so small dynamic blocks inside
+	 * larger streams don't pay to build a full 12-bit compound table.
+	 * Never cap below 9 bits, in case an encoder assigns an artificially
+	 * short EOB codeword.
+	 */
+	if (eob_len < COMPOUND_LITLEN_MIN_EOB_LEN)
+		allow_compound = false;
+	max_table_bits = MAX(9U, eob_len + 1U);
+	max_table_bits = MIN(max_table_bits,
+			     allow_compound ? LITLEN_TABLEBITS :
+					      LITLEN_SMALL_TABLEBITS);
+
 	return ADD_SUFFIX(build_decode_table)(d->u.litlen_decode_table,
 					      d->u.l.lens,
 					      num_litlen_syms,
 					      litlen_decode_results,
-					      allow_compound ?
-						LITLEN_TABLEBITS :
-						LITLEN_SMALL_TABLEBITS,
+					      max_table_bits,
 					      DEFLATE_MAX_LITLEN_CODEWORD_LEN,
 					      d->sorted_syms,
 					      &d->litlen_tablebits,
