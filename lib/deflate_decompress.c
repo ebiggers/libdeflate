@@ -34,8 +34,8 @@
  * - Word accesses rather than byte accesses when reading input
  * - Word accesses rather than byte accesses when copying matches
  * - Faster Huffman decoding combined with various DEFLATE-specific tricks,
- *   including decoding 2 litlen symbols (2 literals, or a literal followed by
- *   a match length) with a single table lookup when they fit in the table
+ *   including decoding 2 literals or a whole short match with a single
+ *   table lookup when they fit in the table
  * - Larger bitbuffer variable that doesn't need to be refilled as often
  * - Other optimizations to remove unnecessary branches
  * - Only full-buffer decompression is supported, so the code doesn't need to
@@ -96,6 +96,9 @@
  *		    amount in REFILL_BITS_BRANCHLESS().  But that one happens
  *		    for free since most CPUs ignore high bits in shift amounts.
  *
+ *		    The fastloop instead keeps 'bitsleft' exact to avoid a
+ *		    zero-extension on each refill.
+ *
  *	- overread_count: the total number of implicit appended zero bytes that
  *			  have been loaded into the bitbuffer, including any
  *			  counted by 'bitsleft' and any already consumed
@@ -140,14 +143,6 @@ typedef machine_word_t bitbuf_t;
  */
 #define FASTLOOP_PRELOADABLE_NBITS	\
 	(UNALIGNED_ACCESS_IS_FAST ? BITBUF_NBITS : CONSUMABLE_NBITS)
-
-/*
- * PRELOAD_SLACK is the minimum number of bits that are guaranteed to be
- * preloadable but not consumable, following REFILL_BITS_IN_FASTLOOP() and any
- * subsequent consumptions.  This is 1 bit if the branchless refill method is
- * being used, and 0 bits otherwise.
- */
-#define PRELOAD_SLACK	MAX(0, FASTLOOP_PRELOADABLE_NBITS - MAX_BITSLEFT)
 
 /*
  * CAN_CONSUME(n) is true if it's guaranteed that if the bitbuffer has just been
@@ -237,6 +232,19 @@ do {									\
 } while (0)
 
 /*
+ * Variant of REFILL_BITS_BRANCHLESS() for the fastloop, where 'bitsleft' is
+ * kept exact in [0, MAX_BITSLEFT] with no garbage in bits 8+, avoiding
+ * zero-extension of 'bitsleft' on each refill.
+ */
+#define REFILL_BITS_BRANCHLESS_EXACT()					\
+do {									\
+	ASSERT(bitsleft <= MAX_BITSLEFT);				\
+	bitbuf |= get_unaligned_leword(in_next) << bitsleft;		\
+	in_next += (bitsleft ^ MAX_BITSLEFT) >> 3;			\
+	bitsleft |= MAX_BITSLEFT & ~7;					\
+} while (0)
+
+/*
  * REFILL_BITS() loads bits from the input buffer until the bitbuffer variable
  * contains at least CONSUMABLE_NBITS consumable bits.
  *
@@ -273,7 +281,7 @@ do {									\
 #define REFILL_BITS()							\
 do {									\
 	if (UNALIGNED_ACCESS_IS_FAST &&					\
-	    likely(in_end - in_next >= sizeof(bitbuf_t))) {		\
+	    likely((size_t)(in_end - in_next) >= sizeof(bitbuf_t))) {	\
 		REFILL_BITS_BRANCHLESS();				\
 	} else {							\
 		REFILL_BITS_LOOP_HINT					\
@@ -300,10 +308,10 @@ do {									\
 	STATIC_ASSERT(UNALIGNED_ACCESS_IS_FAST ||			\
 		      FASTLOOP_PRELOADABLE_NBITS == CONSUMABLE_NBITS);	\
 	if (UNALIGNED_ACCESS_IS_FAST) {					\
-		REFILL_BITS_BRANCHLESS();				\
+		REFILL_BITS_BRANCHLESS_EXACT();				\
 	} else {							\
-		while ((u8)bitsleft < CONSUMABLE_NBITS) {		\
-			bitbuf |= (bitbuf_t)*in_next++ << (u8)bitsleft;	\
+		while (bitsleft < CONSUMABLE_NBITS) {			\
+			bitbuf |= (bitbuf_t)*in_next++ << bitsleft;	\
 			bitsleft += 8;					\
 		}							\
 	}								\
@@ -323,61 +331,69 @@ do {									\
 
 /*
  * FASTLOOP_MAX_BYTES_WRITTEN is the worst-case maximum number of output bytes
- * that are written to during each iteration of the fastloop.  The worst case is
- * 4 literals (consisting of 2 fast literal lookups with 2 literals each), then
- * a match of length DEFLATE_MAX_MATCH_LEN (note: a fused literal+length entry
- * emits at most 1 + SHORT_LENSYM_MAX_MATCH_LEN == 131 <=
- * DEFLATE_MAX_MATCH_LEN), then up to FASTLOOP_MAX_MATCH_OVERRUN bytes of
- * intentional overrun during match copying.
- *
- * This also covers the smaller "overruns" that happen before the match copy:
- * WRITE_FASTLOOP_LITERALS() always stores 2 bytes even for a single literal,
- * and decoding a length entry stores a dummy byte at 'out_next' when there is
- * no fused literal.  If the iteration decodes a match, the match writes >= 3
- * bytes starting at 'out_next', overwriting any such byte; otherwise (only
- * literals and/or end-of-block), the iteration writes at most 3 * 2 == 6 bytes
- * including any 1-byte overrun, well within FASTLOOP_MAX_BYTES_WRITTEN.
+ * that are written to during each iteration of the regular fastloop
+ * (FASTLOOP_CHECKED or FASTLOOP_UNCHECKED).  A split match writes at most
+ * DEFLATE_MAX_MATCH_LEN + FASTLOOP_MAX_MATCH_OVERRUN bytes; two unrolled whole
+ * steps write at most 2 * WHOLE_MATCH_MAX_LEN + 2 bytes, which is much smaller.
+ * FASTLOOP_SIMPLE checks each match length individually and reserves only
+ * FASTLOOP_MAX_MATCH_OVERRUN bytes instead.
  */
 #define FASTLOOP_MAX_BYTES_WRITTEN	\
-	(4 + DEFLATE_MAX_MATCH_LEN + FASTLOOP_MAX_MATCH_OVERRUN)
+	(DEFLATE_MAX_MATCH_LEN + FASTLOOP_MAX_MATCH_OVERRUN)
 
 /*
- * Worst-case maximum number of input bytes that may be read before 'in_next'
- * is checked against 'in_fastloop_end' at the end of a fastloop iteration.
+ * Worst-case number of input bytes that may be read before 'in_next' is
+ * checked against 'in_fastloop_end' at the end of a fastloop iteration.
  *
- * On the first iteration, REFILL_BITS_IN_FASTLOOP() runs once before the loop
- * and up to twice more during the iteration on 64-bit platforms (or up to 5
- * times on 32-bit platforms); on later iterations, 'bitsleft' already starts
- * at >= CONSUMABLE_NBITS from the previous iteration's final refill.  In
- * either case, 'bitsleft' starts >= 0 and ends <= MAX_BITSLEFT, and at most
- * '(2 * LITLEN_TABLEBITS) + LENGTH_MAXBITS + OFFSET_MAXBITS' bits can be
- * consumed in between (2 extra fast literal lookups on 64-bit, then a match;
- * 32-bit skips the extra lookups so this bound is slightly conservative
- * there).  Thus, across all refills in the iteration, at most 'MAX_BITSLEFT +
- * consumed_max' bits can be added to 'bitsleft', advancing 'in_next' by at
- * most 'DIV_ROUND_UP(MAX_BITSLEFT + consumed_max, 8)' bytes.  Finally, adding
- * sizeof(bitbuf_t) accounts for the last REFILL_BITS_BRANCHLESS() reading a
- * word at 'in_next' (which may advance 'in_next' by 0 bytes).
+ * On 64-bit fast-unaligned platforms, the first iteration refills once before
+ * the loop, advancing 'in_next' by up to DIV_ROUND_UP(MAX_BITSLEFT, 8) bytes.
+ * The bottom-of-iteration refill then reads at most sizeof(bitbuf_t) bytes at
+ * 'in_next' before 'in_next < in_fastloop_end' is checked.
+ *
+ * On 32-bit and strict-alignment platforms, up to 3 refills may run in the
+ * split-match path (including a litlen subtable length of up to LENGTH_MAXBITS
+ * bits), consuming at most LENGTH_MAXBITS + OFFSET_TABLEBITS bits before the
+ * 3rd refill (conservatively bounded by LENGTH_MAXBITS + OFFSET_MAXBITS below).
  */
-#define FASTLOOP_MAX_BYTES_READ					\
-	(DIV_ROUND_UP(MAX_BITSLEFT + (2 * LITLEN_TABLEBITS) +	\
-		      LENGTH_MAXBITS + OFFSET_MAXBITS, 8) +	\
-	 sizeof(bitbuf_t))
+#define FASTLOOP_MAX_BYTES_READ						\
+	((CAN_CONSUME_AND_THEN_PRELOAD(LENGTH_MAXBITS +			\
+				       OFFSET_MAXBITS,			\
+				       LITLEN_TABLEBITS) &&		\
+	  CAN_CONSUME(OFFSET_MAXBITS)) ?				\
+	 (DIV_ROUND_UP(MAX_BITSLEFT, 8) + sizeof(bitbuf_t)) :		\
+	 (DIV_ROUND_UP(MAX_BITSLEFT + LENGTH_MAXBITS +			\
+		       OFFSET_MAXBITS, 8) + sizeof(bitbuf_t)))
 
 /*
  * Minimum remaining uncompressed output buffer space (in bytes) required (in
  * addition to 'in_next < in_fastloop_end') before generating compound
- * (2-literal and fused literal+length) entries and allowing the litlen main
- * table to grow from LITLEN_SMALL_TABLEBITS (11) up to LITLEN_TABLEBITS (12).
+ * entries and allowing the litlen main table to grow to LITLEN_TABLEBITS.
  * For smaller blocks/buffers, the extra table-building work outweighs the
  * fastloop speedup.
  *
- * This is purely a performance heuristic.  Correctness doesn't depend on it,
- * since the generic (non-fast) loop supports compound entries too.  Note that
- * it's based on the remaining output buffer space rather than the size of the
- * block, since the latter isn't known in advance.
+ * Note that it's based on the remaining output buffer space rather than the
+ * size of the block, since the latter isn't known in advance.  This threshold
+ * is a performance heuristic only, not a correctness invariant.
  */
-#define COMPOUND_LITLEN_MIN_OUT_BYTES	8192
+#define COMPOUND_LITLEN_MIN_OUT_BYTES	4096
+
+/*
+ * Heuristics for small dynamic Huffman blocks inside a larger output buffer.
+ * Because EOB occurs once per block, its codeword length approximates
+ * log2(block_symbols).  When eob_len + 1 >= max_codeword_len (excluding
+ * artificially short EOB codewords):
+ *
+ *	- If the block has at least COMPOUND_LITLEN_EOB_MIN_SYMS used symbols,
+ *	  skip compound entries when eob_len < COMPOUND_LITLEN_MIN_EOB_LEN, and
+ *	  otherwise cap max_table_bits at eob_len + 1 (limiting eob_len == 10
+ *	  to 11 bits on 64-bit).
+ *	- If the block has fewer used symbols (e.g. DNA or numeric CSV, where
+ *	  even huge blocks have eob_len of 7-9), keep compound entries enabled
+ *	  but cap max_table_bits at eob_len + 4 so repeated tiny blocks do not
+ *	  build a full 12-bit table for rare pairs.
+ */
+#define COMPOUND_LITLEN_MIN_EOB_LEN	10
+#define COMPOUND_LITLEN_EOB_MIN_SYMS	32
 
 /*****************************************************************************
  *                              Huffman decoding                             *
@@ -397,9 +413,8 @@ do {									\
  * entries for prefixes of codewords longer than TABLEBITS contain a "pointer"
  * to the appropriate subtable along with the number of bits it is indexed with.
  *
- * The most efficient way to allocate subtables is to allocate them dynamically
- * after the main table.  The worst-case number of table entries needed,
- * including subtables, is precomputable; see the ENOUGH constants below.
+ * The worst-case number of table entries needed, including subtables, is
+ * precomputable; see the ENOUGH constants below.
  *
  * A useful optimization is to store the codeword lengths in the decode table so
  * that they don't have to be looked up by indexing a separate table that maps
@@ -424,54 +439,34 @@ do {									\
  *	  16-bit store, and it handles 1-literal and 2-literal entries without
  *	  branching on which kind of entry it has.
  *
- *	- Literal+length entries, which contain a literal followed by a match
- *	  length symbol.  Runs of literals usually end with a match, so this
- *	  folds the last literal of a run into the lookup that decodes the
- *	  length.  Only length symbols FIRST_SHORT_LENSYM through
- *	  LAST_SHORT_LENSYM (257-280: length bases 3-115, at most 4 extra bits)
- *	  are supported.  These cover most matches in practice, and limiting
- *	  the length symbols this way lets the length base fit in the entry
- *	  next to the literal, and keeps the number of bits consumed and bytes
- *	  written within the bounds that already apply to plain length entries.
+ *	- Whole-match entries.  The index contains a length codeword, its
+ *	  extra bits, and an offset codeword.  Only the extra offset bits
+ *	  need to be extracted separately.
  *
- * Other combinations aren't supported.  A length symbol is never directly
- * followed by another litlen symbol, as any extra length bits and the match
- * offset come in between.  End-of-block occurs only once per block, so it isn't
- * worth combining with anything.  More than 2 symbols per entry isn't supported
- * either, as a 32-bit entry only has room for 2 literals alongside the flags
- * and bit counts.  Finally, compound entries exist only in the main table, as
- * symbols are combined only when both of their codewords fit in the main table
- * index.  Subtable entries always decode exactly 1 symbol.
+ * Keep the bit counts separate from the decoded values so that the loads on
+ * the critical path touch at most 4 KiB (2 KiB on 32-bit platforms).  Only
+ * the main table uses this layout.  Subtables still use 32-bit entries and
+ * always decode exactly one symbol.
  *
  * Compound entries aren't free, though.  To be useful they need a larger main
  * table, which takes longer to build and uses more L1 cache, and generating
  * them adds work to building the table.  So the litlen main table may use up to
- * LITLEN_TABLEBITS (12) bits when compound entries are generated, but only up
+ * LITLEN_TABLEBITS bits when compound entries are generated, but only up
  * to LITLEN_SMALL_TABLEBITS (11) bits otherwise.  Compound entries are
  * generated only when enough input and output space remains for the fastloop to
  * amortize the extra work (see COMPOUND_LITLEN_MIN_OUT_BYTES), and only when at
- * least one pair of codewords fits in LITLEN_TABLEBITS bits.  The latter never
- * holds for static Huffman blocks, and it rarely holds for data with nearly
- * uniform literal frequencies, such as already-compressed data.  When compound
- * entries are generated, the main table is made just large enough to hold all
- * of them and the longest codeword, up to LITLEN_TABLEBITS bits.  Whether
- * compound entries are generated affects performance only, not correctness, as
- * the generic loop supports them too.
+ * least one pair fits.  For small dynamic blocks (detected via the EOB codeword
+ * length), compound entries may be skipped or restricted to a smaller main
+ * table; see COMPOUND_LITLEN_MIN_EOB_LEN.  When compound entries are generated,
+ * the main table is made just large enough to hold all of them and the longest
+ * codeword, up to that limit (at most LITLEN_TABLEBITS bits).  Whether compound
+ * entries are generated affects performance only, not correctness, as the
+ * generic loop supports them too.
  *
- * Compound entries are filled in as part of build_decode_table()'s incremental
- * table doubling, at the point where the table has '2**n' entries, where 'n' is
- * the total length of the two codewords; later doublings then replicate them.
- * Compound entries overwrite only the replicated single-literal entries for
- * their 1st symbol where it is followed by an eligible 2nd symbol; because the
- * code is prefix-free, they never collide with each other, with other
- * single-symbol entries, or with subtable pointers.  For details, see
- * build_decode_table() and fill_compound_litlen_entries() in
- * decompress_template.h.
- *
- * For the exact decode table entry format we use, including for compound
- * entries, see the definitions of the *_decode_results[] arrays below.
+ * Compound entries are filled in as part of build_litlen_decode_table()'s
+ * incremental table doubling.  See build_litlen_decode_table() and
+ * fill_compound_litlen_entries() in decompress_template.h.
  */
-
 
 /*
  * These are the TABLEBITS values we use for each of the DEFLATE Huffman codes,
@@ -486,6 +481,10 @@ do {									\
  * performance; however, it increases memory usage and makes building the table
  * take longer, which decreases performance.  We choose values that work well in
  * practice, making subtables rarely needed without making the tables too large.
+ *
+ * Use up to 12 bits for the litlen table on 64-bit platforms.  On 32-bit
+ * platforms, limit it to 11 so that even with 13 extra offset bits a whole
+ * match fits in the 24 bits guaranteed by a single refill.
  *
  * Our choice of OFFSET_TABLEBITS == 8 is a bit low; without any special
  * considerations, 9 would fit the trade-off curve better.  However, there is a
@@ -505,9 +504,13 @@ do {									\
  * OFFSET_TABLEBITS are smaller, so going dynamic there isn't as useful, and
  * OFFSET_TABLEBITS=8 is useful as mentioned above.
  *
+ * For dynamic blocks, the EOB codeword length can also suppress compound
+ * entries or limit the compound table size; see build_litlen_decode_table().
+ *
  * Each TABLEBITS value has a corresponding ENOUGH value that gives the
- * worst-case maximum number of decode table entries, including the main table
- * and all subtables.  The ENOUGH value depends on three parameters:
+ * worst-case maximum number of decode table entries (including the main table
+ * and all subtables for precode and offset, or just subtables for litlen's SoA
+ * layout).  The ENOUGH value depends on three parameters:
  *
  *	(1) the maximum number of symbols in the code (DEFLATE_NUM_*_SYMS)
  *	(2) the maximum number of main table bits (*_TABLEBITS)
@@ -517,11 +520,136 @@ do {									\
  */
 #define PRECODE_TABLEBITS	7
 #define PRECODE_ENOUGH		128	/* enough.py 19 7 7	*/
-#define LITLEN_SMALL_TABLEBITS	11	/* enough.py 288 11 15 = 2342 <= LITLEN_ENOUGH */
-#define LITLEN_TABLEBITS	12
-#define LITLEN_ENOUGH		4382	/* enough.py 288 12 15	*/
+#define LITLEN_SMALL_TABLEBITS	11
+#if SIZE_MAX > UINT32_MAX
+#  define LITLEN_TABLEBITS	12
+#else
+#  define LITLEN_TABLEBITS	11
+#endif
+/*
+ * Worst-case number of litlen subtable entries.  Subtables only exist when
+ * table_bits >= LITLEN_SMALL_TABLEBITS (11): the EOB-based compound limits only
+ * apply when eob_len + 1 >= max_codeword_len and always keep max_table_bits >=
+ * eob_len + 1, so they never push codewords into subtables.  The worst case
+ * therefore remains at table_bits == 11: enough.py 288 11 15 = 2342, so
+ * 2342 - 2048 = 294 subtable entries (vs. 286 at 12).  This also exceeds
+ * DEFLATE_NUM_LITERALS (256), so build_litlen_decode_table() can alias
+ * short_lits[] to subtables[].
+ */
+#define LITLEN_SUBTABLE_ENOUGH	294
 #define OFFSET_TABLEBITS	8
 #define OFFSET_ENOUGH		402	/* enough.py 32 8 15	*/
+
+/*
+ * The litlen main table uses a structure of arrays (SoA):
+ *
+ *	d->u.fast.totals[idx]:
+ *		< 128:  "whole" step (1-2 literals or a complete short match).
+ *		        Value is total bits consumed (<= WHOLE_MATCH_MAX_BITS).
+ *		== 128: EOB (subtable_bits == 0) or subtable pointer.
+ *		> 128:  "split" match length (offset decoded separately).
+ *		        Value is 128 + len_cw_bits + len_extra_bits.
+ *
+ *	d->u.fast.steps[idx]: 8-byte payload for the entry.
+ *
+ * Copying 16 bytes at a time lets literals and short matches use the same
+ * instructions.  For a match, requiring offset >= 16 ensures the 16-byte load
+ * never overlaps the preceding 2-byte store at out_next, never overlaps its
+ * destination, and never reads uninitialized bytes past out_next.  This avoids
+ * store-to-load forwarding stalls and keeps MemorySanitizer clean.  Check the
+ * base of each offset symbol so this holds for every value of the extra bits.
+ * Thus offset symbol 7 (distances 13..16) remains a split match.
+ *
+ * For literals we use the same offset calculation as for matches, but
+ * shift out all but the top bit.  Masking it with the literals gives 0
+ * or 1, yielding a dummy offset of 128 or 129.  This keeps the dummy load
+ * away from recent stores to avoid forwarding stalls, without requiring
+ * much history before entering the fastloop.
+ */
+#define LITLEN_TOTAL_EXCEPTIONAL	128
+#define WHOLE_MATCH_MAX_LEN		16
+#define WHOLE_MATCH_MIN_DIST		WHOLE_MATCH_MAX_LEN
+#define WHOLE_MATCH_MAX_BITS		(LITLEN_TABLEBITS + \
+					 DEFLATE_MAX_EXTRA_OFFSET_BITS)
+#define MAX_SHORT_LENGTHS		(WHOLE_MATCH_MAX_LEN - \
+					 DEFLATE_MIN_MATCH_LEN + 1)
+#define LITERAL_DUMMY_OFFSET		128
+#define LITERAL_SHIFT			(BITBUF_NBITS - 1)
+
+/*
+ * Keep each payload to 8 bytes for scaled indexing.  Fields not used by
+ * an entry are zero.  For matches, the offset (whole match) or length
+ * (split match) is base + ((bitbuf >> shift) & low).
+ *
+ * For literals, low holds the bytes to store, in little-endian order.
+ * For EOB and subtable pointers, shift is the number of bits to drop.
+ * A subtable pointer also stores the starting index in base.
+ */
+struct litlen_step {
+	u16 low;
+	u16 base;
+	u8 shift;
+	u8 num_lits;		/* 1 or 2 for literals */
+	u8 subtable_bits;	/* Nonzero only for subtable pointers */
+	u8 output_len;		/* Bytes produced by a whole step */
+};
+
+/*
+ * Store a litlen_step entry as a single 64-bit write on little-endian
+ * platforms.  Assigning a compound literal causes gcc and clang to emit
+ * several narrow stores per entry.
+ */
+static forceinline void
+store_litlen_step(struct litlen_step *dst, u16 low, u16 base,
+		  u8 shift, u8 num_lits, u8 subtable_bits, u8 output_len)
+{
+	STATIC_ASSERT(sizeof(struct litlen_step) == 8);
+	STATIC_ASSERT(offsetof(struct litlen_step, low) == 0);
+	STATIC_ASSERT(offsetof(struct litlen_step, base) == 2);
+	STATIC_ASSERT(offsetof(struct litlen_step, shift) == 4);
+	STATIC_ASSERT(offsetof(struct litlen_step, num_lits) == 5);
+	STATIC_ASSERT(offsetof(struct litlen_step, subtable_bits) == 6);
+	STATIC_ASSERT(offsetof(struct litlen_step, output_len) == 7);
+
+	if (CPU_IS_LITTLE_ENDIAN()) {
+		u64 v = (u64)low | ((u64)base << 16) |
+			((u64)shift << 32) | ((u64)num_lits << 40) |
+			((u64)subtable_bits << 48) | ((u64)output_len << 56);
+		memcpy(dst, &v, sizeof(v));
+	} else {
+		*dst = (struct litlen_step){
+			.low = low,
+			.base = base,
+			.shift = shift,
+			.num_lits = num_lits,
+			.subtable_bits = subtable_bits,
+			.output_len = output_len,
+		};
+	}
+}
+
+/*
+ * Offset symbols eligible for whole matches, grouped by codeword length.
+ * The symbols with length n are in [start[n], end[n]).  Bit n of len_mask
+ * indicates whether this range is nonempty.
+ */
+struct offset_short_syms {
+	u8  start[LITLEN_TABLEBITS];
+	u8  end[LITLEN_TABLEBITS];
+	u8  sym[DEFLATE_NUM_OFFSET_SYMS];
+	u16 cw[DEFLATE_NUM_OFFSET_SYMS];
+	u32 len_mask;
+};
+
+/*
+ * A short match length, including the value of its extra bits, that
+ * could be paired with an offset codeword.
+ */
+struct short_match_length {
+	u16 word;    /* bit-reversed len cw | (extra_val << len_cw_bits) */
+	u8  bits;    /* len_cw_bits + len_extra_bits */
+	u8  bytes;   /* match length in 3..WHOLE_MATCH_MAX_LEN */
+};
 
 /*
  * make_decode_table_entry() creates a decode table entry for the given symbol
@@ -565,200 +693,94 @@ static const u32 precode_decode_results[] = {
 
 /* Litlen and offset decode table entry flags */
 
-/* Indicates a literal entry in the litlen decode table */
+/* Indicates a literal entry in a litlen subtable */
 #define HUFFDEC_LITERAL			0x80000000
 
 /*
  * Indicates that HUFFDEC_SUBTABLE_POINTER or HUFFDEC_END_OF_BLOCK is set.
  *
- * In litlen decode table entries, this bit overlaps the low bit of the 1st
- * literal.  So it's meaningful only when HUFFDEC_LITERAL is not set.
+ * In litlen subtable entries, this bit overlaps the low bit of the literal
+ * value.  So it's meaningful only when HUFFDEC_LITERAL is not set.
  */
 #define HUFFDEC_EXCEPTIONAL		0x00008000
 
-/*
- * Indicates a subtable pointer entry in the litlen or offset decode table.
- * Unlike HUFFDEC_EXCEPTIONAL and HUFFDEC_END_OF_BLOCK, this bit is never set
- * in literal, length, or end-of-block entries, so it may be tested before
- * HUFFDEC_LITERAL when convenient (as done in the generic loop).
- */
+/* Indicates a subtable pointer entry in offset_decode_table */
 #define HUFFDEC_SUBTABLE_POINTER	0x00004000
 
 /*
- * Indicates an end-of-block entry in the litlen decode table when
+ * Indicates an end-of-block entry in a litlen subtable when
  * HUFFDEC_EXCEPTIONAL is also set.
- *
- * When HUFFDEC_LITERAL and HUFFDEC_EXCEPTIONAL are both clear (i.e. a length
- * entry), this same bit serves as HUFFDEC_LIT_LENGTH, indicating a fused
- * (literal, length) entry.  Because (HUFFDEC_LIT_LENGTH >> 8) == 0x20, this bit
- * lies just outside the 5-bit field extracted by '(entry >> 8) & 0x1F' (bits
- * 12-8), so it doesn't disturb the codeword length stored there.  Since this
- * bit is overloaded, HUFFDEC_END_OF_BLOCK may be tested only after
- * HUFFDEC_EXCEPTIONAL has been found to be set.
  */
 #define HUFFDEC_END_OF_BLOCK		0x00002000
-#define HUFFDEC_LIT_LENGTH_SHIFT	13
-#define HUFFDEC_LIT_LENGTH		(1U << HUFFDEC_LIT_LENGTH_SHIFT)
 
-/* Indicates a 2-literal entry in the litlen decode table */
-#define HUFFDEC_DOUBLE_LITERAL_SHIFT	12
-#define HUFFDEC_DOUBLE_LITERAL		(1U << HUFFDEC_DOUBLE_LITERAL_SHIFT)
-
-/* Location of the literal value(s) in litlen decode table literal entries */
+/* Location of the literal value in litlen subtable literal entries */
 #define HUFFDEC_LITERAL1_SHIFT		15
-#define HUFFDEC_LITERAL1_MASK		(0xFFU << HUFFDEC_LITERAL1_SHIFT)
-#define HUFFDEC_LITERAL2_SHIFT		23
-#define HUFFDEC_LITERAL2_MASK		(0xFFU << HUFFDEC_LITERAL2_SHIFT)
 
 /*
- * Range of litlen match-length symbols eligible for fusion into a single
- * (literal, length) decode table entry.  Symbols 257..280 have length_base in
- * 3..115 (<= 127, fitting in bits 22-16 below the 8-bit literal in bits 30-23)
- * and at most 4 extra bits, so total consumed bits <= LITLEN_TABLEBITS + 4
- * (16 <= LENGTH_MAXFASTBITS), and total output bytes written is at most
- * 1 + 115 + 15 == 131 <= DEFLATE_MAX_MATCH_LEN.
- */
-#define FIRST_SHORT_LENSYM		257
-#define LAST_SHORT_LENSYM		280
-#define MAX_NUM_SHORT_LENSYMS		(LAST_SHORT_LENSYM - FIRST_SHORT_LENSYM + 1)
-#define SHORT_LENSYM_BASE_MASK		0x7FU
-#define SHORT_LENSYM_MAX_MATCH_LEN	(115 + ((1U << 4) - 1))
-
-/*
- * Temporary state used by build_decode_table() when generating compound
- * (2-literal and fused literal+length) litlen decode table entries:
+ * Temporary state used by build_litlen_decode_table() when generating compound
+ * (2-literal and whole-match) entries in the litlen main table.  Fields are
+ * initialized selectively on the hot path to avoid clearing the whole struct:
  *
- * - lit_start[len] and lit_end[len] delimit the range of short_lits[] (see
- *   below) that holds the literals whose codewords have length 'len'.
- *
- * - lensym_start[len] and lensym_end[len] likewise delimit the range of
- *   short_lensym_res[] and short_lensym_cw[] that holds the "short" length
- *   symbols (FIRST_SHORT_LENSYM..LAST_SHORT_LENSYM) whose codewords have
- *   length 'len'.  short_lensym_res[] holds their litlen_decode_results[]
- *   values, and short_lensym_cw[] holds their (bit-reversed) codewords.
- *
- * - min_lit_cw_len and min_lensym_cw_len are the shortest codeword lengths of
- *   any literal and any short length symbol, respectively, or LITLEN_TABLEBITS
- *   + 1 if there is no such symbol of length < LITLEN_TABLEBITS.
- *
- * Ranges for codeword lengths that have no such symbols are empty (start ==
- * end == 0).  Since each symbol in a pair needs at least 1 bit, only codeword
- * lengths up to SHORT_LIT_MAX_CW_LEN == LITLEN_TABLEBITS - 1 are needed.
+ *	- min_lit_cw_len, num_lengths, and min_match_bits are always set when
+ *	  compound entries are enabled (have_lits || have_lengths).
+ *	- lit_start[] and lit_end[] are initialized and valid only when
+ *	  have_lits is true (2 * min_lit_cw_len <= table_bits).
+ *	- lengths[0..num_lengths - 1] and min_match_bits (nonzero) are valid
+ *	  only when have_lengths is true (offset_syms != NULL).
  */
 struct litlen_compound_syms {
 	u16 lit_start[LITLEN_TABLEBITS];
 	u16 lit_end[LITLEN_TABLEBITS];
-	u8 lensym_start[LITLEN_TABLEBITS];
-	u8 lensym_end[LITLEN_TABLEBITS];
-	u32 short_lensym_res[MAX_NUM_SHORT_LENSYMS];
-	u16 short_lensym_cw[MAX_NUM_SHORT_LENSYMS];
+	struct short_match_length lengths[MAX_SHORT_LENGTHS];
+	unsigned num_lengths;
 	unsigned min_lit_cw_len;
-	unsigned min_lensym_cw_len;
+	unsigned min_match_bits;
 };
 
 /*
- * Format of the temporary short_lits[] entries that build_decode_table() uses
- * to generate compound (2-literal and fused literal+length) entries of the
- * litlen decode table:
+ * Format of the temporary short_lits[] entries (aliased to
+ * d->u.fast.subtables[]) used when generating 2-literal entries:
  *
- *	Bit 22-15:  literal value (at HUFFDEC_LITERAL1_SHIFT)
- *	Bit 10-0:   codeword (bit-reversed)
- *
- * All other bits are 0, so the literal value can be isolated with
- * '~SHORT_LIT_CODEWORD_MASK' (and shifted left when it needs to go at
- * HUFFDEC_LITERAL2_SHIFT).  Since each symbol in a compound pair uses at least
- * 1 bit and the total codeword length is at most LITLEN_TABLEBITS, the codeword
- * length of each one is at most LITLEN_TABLEBITS - 1.
+ *	Bit 23-16:  literal value
+ *	Bit 10-0:   codeword (bit-reversed; bit 9-0 on 32-bit)
  */
 #define SHORT_LIT_MAX_CW_LEN		(LITLEN_TABLEBITS - 1)
 #define SHORT_LIT_CODEWORD_MASK		((1U << SHORT_LIT_MAX_CW_LEN) - 1)
-#define MAKE_SHORT_LIT(sym, codeword)	\
-	(((u32)(sym) << HUFFDEC_LITERAL1_SHIFT) | (codeword))
-
-/*
- * Write the 1 or 2 literals given by the literal entry 'entry' to 'out_next',
- * and advance 'out_next' by the number of literals.  For efficiency, this
- * always writes 2 bytes, even if there is only 1 literal.  (In that case, the
- * extra byte is 0 and is written just past the new 'out_next'.)  Therefore,
- * this can be used only in the fastloop, where such overruns are allowed.
- */
-#define WRITE_FASTLOOP_LITERALS(entry)					\
-do {									\
-	put_unaligned_le16((u16)((entry) >> HUFFDEC_LITERAL1_SHIFT),	\
-			   out_next);					\
-	out_next += 1 + (((entry) >> HUFFDEC_DOUBLE_LITERAL_SHIFT) & 1);\
-} while (0)
+#define MAKE_SHORT_LIT(sym, codeword)	(((u32)(sym) << 16) | (codeword))
 
 /* Maximum number of bits that can be consumed by decoding a match length */
 #define LENGTH_MAXBITS		(DEFLATE_MAX_LITLEN_CODEWORD_LEN + \
 				 DEFLATE_MAX_EXTRA_LENGTH_BITS)
-#define LENGTH_MAXFASTBITS	(LITLEN_TABLEBITS /* no subtable needed */ + \
-				 DEFLATE_MAX_EXTRA_LENGTH_BITS)
 
 /*
- * Here is the format of our litlen decode table entries.  Bits not explicitly
+ * Format of u32 entries in d->u.fast.subtables[] (litlen subtable entries; the
+ * main table uses the SoA 'totals[]' + 'steps[]' format described above).
+ * Subtable entries always decode exactly 1 symbol.  Bits not explicitly
  * described contain zeroes:
  *
- *	Literals (1 or 2 literals):
+ *	Literals:
  *		Bit 31:     1 (HUFFDEC_LITERAL)
- *		Bit 30-23:  2nd literal value (if HUFFDEC_DOUBLE_LITERAL; 0 otherwise)
- *		Bit 22-15:  1st literal value (overlaps HUFFDEC_EXCEPTIONAL)
- *		Bit 14:     0 (!HUFFDEC_SUBTABLE_POINTER)
- *		Bit 13:     0 (!HUFFDEC_END_OF_BLOCK)
- *		Bit 12:     1 if 2 literals (HUFFDEC_DOUBLE_LITERAL), else 0
- *		Bit 11-8:   remaining codeword length (0 if double literal) [not used]
- *		Bit 3-0:    remaining codeword length (1st + 2nd if double literal)
- *	Lengths (plain or fused literal+length):
+ *		Bit 22-15:  literal value (overlaps HUFFDEC_EXCEPTIONAL)
+ *		Bit 11-8:   remaining codeword length [not used]
+ *		Bit 3-0:    remaining codeword length
+ *	Lengths:
  *		Bit 31:     0 (!HUFFDEC_LITERAL)
- *		Bit 30-23:  preceding literal (if HUFFDEC_LIT_LENGTH), else
- *		            bits 24-23 hold upper bits of length_base (30-25 zero)
- *		Bit 22-16:  length base value (3..115 if HUFFDEC_LIT_LENGTH;
- *		            low 7 bits of 3..258 otherwise)
+ *		Bit 24-16:  length base value (3..258)
  *		Bit 15:     0 (!HUFFDEC_EXCEPTIONAL)
- *		Bit 14:     0 (!HUFFDEC_SUBTABLE_POINTER)
- *		Bit 13:     1 if preceding literal present (HUFFDEC_LIT_LENGTH), else 0
- *		Bit 12:     0 (!HUFFDEC_DOUBLE_LITERAL)
- *		Bit 11-8:   remaining codeword length (lit+len sum if fused)
+ *		Bit 11-8:   remaining codeword length
  *		Bit 4-0:    remaining codeword length + number of extra bits
  *	End of block:
  *		Bit 31:     0 (!HUFFDEC_LITERAL)
  *		Bit 15:     1 (HUFFDEC_EXCEPTIONAL)
- *		Bit 14:     0 (!HUFFDEC_SUBTABLE_POINTER)
  *		Bit 13:     1 (HUFFDEC_END_OF_BLOCK)
- *		Bit 12:     0 (!HUFFDEC_DOUBLE_LITERAL)
  *		Bit 11-8:   remaining codeword length [not used]
  *		Bit 3-0:    remaining codeword length
- *	Subtable pointer:
- *		Bit 31:     0 (!HUFFDEC_LITERAL)
- *		Bit 30-16:  index of start of subtable
- *		Bit 15:     1 (HUFFDEC_EXCEPTIONAL)
- *		Bit 14:     1 (HUFFDEC_SUBTABLE_POINTER)
- *		Bit 13:     0 (!HUFFDEC_END_OF_BLOCK)
- *		Bit 12:     0 (!HUFFDEC_DOUBLE_LITERAL)
- *		Bit 11-8:   number of subtable bits
- *		Bit 3-0:    number of main table bits
  *
  * This format has several desirable properties:
  *
  *	- The codeword length, length slot base, and number of extra length bits
  *	  are all built in.  This eliminates the need to separately look up this
  *	  information by indexing separate arrays by symbol or length slot.
- *
- *	- The HUFFDEC_* flags enable easily distinguishing between the different
- *	  types of entries.  The HUFFDEC_LITERAL flag enables a fast path for
- *	  literals; the high bit is used for this, as some CPUs can test the
- *	  high bit more easily than other bits.  Once literals have been
- *	  excluded, the HUFFDEC_EXCEPTIONAL flag makes it possible to detect
- *	  the two unlikely cases (subtable pointer and end of block) in a
- *	  single bit flag test.  (HUFFDEC_EXCEPTIONAL must not be tested
- *	  before HUFFDEC_LITERAL, as it overlaps the low bit of the 1st
- *	  literal.)
- *
- *	- The literal value(s) are located such that
- *	  'entry >> HUFFDEC_LITERAL1_SHIFT' has the 1st literal in bits 7-0 and
- *	  the 2nd literal (or 0 for single-literal entries) in bits 15-8, so
- *	  WRITE_FASTLOOP_LITERALS() can store both in order via a single
- *	  put_unaligned_le16() call (even on big-endian CPUs).
  *
  *	- The low byte is the number of bits that need to be removed from the
  *	  bitstream, including any extra bits so that they don't need to be
@@ -770,15 +792,15 @@ do {									\
  *	  the mask fold into the shift instruction) and allows
  *	  EXTRACT_VARBITS8(word, entry) to use 'entry' without masking to u8.
  *
- *	- Bit 12 is 0 when either the "remaining codeword length" or "number of
- *	  subtable bits" in bits 11-8 is needed (i.e. on length and subtable
- *	  pointer entries), allowing bits 11-8 to be extracted with '& 0x1F'
+ *	- Bit 12 is 0, allowing bits 11-8 to be extracted with '& 0x1F'
  *	  rather than '& 0xF'.  When used to shift a 32-bit value, this masking
  *	  happens implicitly on most architectures via the shift amount being
  *	  truncated, saving an 'and' instruction.
  *
- * litlen_decode_results[] contains the static part of the entry for each
- * symbol.  make_decode_table_entry() produces the final entries.
+ * litlen_decode_results[] contains the static part of each symbol's entry.
+ * make_decode_table_entry() uses it to build subtable entries, and
+ * build_litlen_decode_table() also reads its length bases and extra-bit counts
+ * when building the SoA main table.
  */
 static const u32 litlen_decode_results[] = {
 
@@ -871,8 +893,6 @@ static const u32 litlen_decode_results[] = {
 /* Maximum number of bits that can be consumed by decoding a match offset */
 #define OFFSET_MAXBITS		(DEFLATE_MAX_OFFSET_CODEWORD_LEN + \
 				 DEFLATE_MAX_EXTRA_OFFSET_BITS)
-#define OFFSET_MAXFASTBITS	(OFFSET_TABLEBITS /* no subtable needed */ + \
-				 DEFLATE_MAX_EXTRA_OFFSET_BITS)
 
 /*
  * Here is the format of our offset decode table entries.  Bits not explicitly
@@ -891,9 +911,9 @@ static const u32 litlen_decode_results[] = {
  *		Bit 11-8:   number of subtable bits
  *		Bit 3-0:    number of main table bits
  *
- * These work the same way as the length entries (without fused literals) and
- * the subtable pointer entries, respectively, in the litlen decode table.  See
- * litlen_decode_results[] above.
+ * Offset entries use the same layout as length entries in litlen subtables
+ * (see litlen_decode_results[] above); subtable pointer entries point directly
+ * into offset_decode_table[].
  */
 static const u32 offset_decode_results[] = {
 #define ENTRY(offset_base, num_extra_bits)	\
@@ -907,6 +927,25 @@ static const u32 offset_decode_results[] = {
 	ENTRY(4097  , 11) , ENTRY(6145  , 11) , ENTRY(8193  , 12) , ENTRY(12289 , 12) ,
 	ENTRY(16385 , 13) , ENTRY(24577 , 13) , ENTRY(24577 , 13) , ENTRY(24577 , 13) ,
 #undef ENTRY
+};
+
+/*
+ * Number of consecutive small static Huffman blocks that may reuse a cached
+ * STATIC_CODES_COMPOUND table before downgrading back to STATIC_CODES_SMALL.
+ * Waiting avoids rebuild thrashing when small and large static blocks
+ * alternate (e.g. a trailing small or empty static block), while downgrading
+ * lets sustained streams of small static blocks return to FASTLOOP_SIMPLE.
+ * The exact value is a heuristic crossover; in testing with 16 KiB + N x 128 B
+ * static blocks, keeping the table avoids a 13-20% thrashing penalty whenever
+ * N < threshold.
+ */
+#define STATIC_CODES_DOWNGRADE_COUNT	8
+
+/* Cached state of the static Huffman decode tables in 'd'. */
+enum static_codes_state {
+	STATIC_CODES_NONE = 0,
+	STATIC_CODES_SMALL,
+	STATIC_CODES_COMPOUND,
 };
 
 /*
@@ -927,8 +966,12 @@ struct libdeflate_decompressor {
 	 * 'precode_decode_table' are unneeded after 'lens' has been filled.
 	 * Furthermore, 'lens' need not be retained after building the litlen
 	 * and offset decode tables.  In fact, 'lens' can be in union with
-	 * 'litlen_decode_table' provided that 'offset_decode_table' is separate
-	 * and is built first.
+	 * 'fast' provided that 'offset_decode_table' is separate and is built
+	 * first.
+	 *
+	 * 'fast.totals' is placed at offset 0 of the struct so the hottest
+	 * load in the fastloop uses a zero-displacement addressing mode and
+	 * all tables share the single base register 'd'.
 	 */
 
 	union {
@@ -942,15 +985,21 @@ struct libdeflate_decompressor {
 			u32 precode_decode_table[PRECODE_ENOUGH];
 		} l;
 
-		u32 litlen_decode_table[LITLEN_ENOUGH];
+		struct {
+			u8 totals[1U << LITLEN_TABLEBITS];
+			struct litlen_step steps[1U << LITLEN_TABLEBITS];
+			u32 subtables[LITLEN_SUBTABLE_ENOUGH];
+		} fast;
 	} u;
 
 	u32 offset_decode_table[OFFSET_ENOUGH];
 
-	/* used only during build_decode_table() */
+	/* used only during Huffman decode table building */
 	u16 sorted_syms[DEFLATE_MAX_NUM_SYMS];
 
-	bool static_codes_loaded;
+	u8 static_codes_state;
+	u8 static_codes_small_count;
+	bool litlen_has_whole_match;
 	unsigned litlen_tablebits;
 
 	/* The free() function for this struct, chosen at allocation time */
@@ -969,9 +1018,8 @@ typedef enum libdeflate_result (*decompress_func_t)
 
 struct fastloop_ctx {
 	/*
-	 * The 'out' pointer is an input only.  Put it at offset 0 because
-	 * decompress_fastloop_checked() loads it on each match, as that was
-	 * seen to reduce register spilling elsewhere in some cases.
+	 * The 'out' pointer is an input only.  Keep it at offset 0 for cheap
+	 * access in the checked fastloops.
 	 */
 	const u8 *out;
 	/* The following are both inputs and outputs to the fastloop. */
@@ -979,6 +1027,22 @@ struct fastloop_ctx {
 	u8 *out_next;
 	bitbuf_t bitbuf;
 	u32 bitsleft;
+};
+
+/*
+ * Instantiate the fastloop three ways; see decompress_fastloop_body().
+ *
+ * - FASTLOOP_SIMPLE:    for tables with no whole-match entries (1- or 2-literal
+ *                       entries only); checks every match offset and length.
+ * - FASTLOOP_CHECKED:   for tables with whole-match entries while fewer than
+ *                       32 KiB of output history exist; checks every offset.
+ * - FASTLOOP_UNCHECKED: for tables with whole-match entries once at least
+ *                       32 KiB of output history exist; omits offset checks.
+ */
+enum fastloop_type {
+	FASTLOOP_SIMPLE,
+	FASTLOOP_CHECKED,
+	FASTLOOP_UNCHECKED,
 };
 
 enum fastloop_result {
@@ -1107,13 +1171,13 @@ libdeflate_alloc_decompressor_ex(const struct libdeflate_options *options)
 	 * Note that only certain parts of the decompressor actually must be
 	 * initialized here:
 	 *
-	 * - 'static_codes_loaded' must be initialized to false.
+	 * - 'static_codes_state' must be initialized to STATIC_CODES_NONE (0).
 	 *
 	 * - The first half of the main portion of each decode table must be
 	 *   initialized to any value, to avoid reading from uninitialized
-	 *   memory during table expansion in build_decode_table().  (Although,
+	 *   memory during table expansion in the table builders.  (Although,
 	 *   this is really just to avoid warnings with dynamic tools like
-	 *   valgrind, since build_decode_table() is guaranteed to initialize
+	 *   valgrind, since the table builders are guaranteed to initialize
 	 *   all entries eventually anyway.)
 	 *
 	 * - 'free_func' must be set.
