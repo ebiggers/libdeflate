@@ -190,93 +190,26 @@ ADD_SUFFIX(fill_compound_litlen_entries)(u32 * restrict decode_table,
 }
 
 /*
- * Build a table for fast decoding of symbols from a Huffman code.  As input,
- * this function takes the codeword length of each symbol which may be used in
- * the code.  As output, it produces a decode table for the canonical Huffman
- * code described by the codeword lengths.  The decode table is built with the
- * assumption that it will be indexed with "bit-reversed" codewords, where the
- * low-order bit is the first bit of the codeword.  This format is used for all
- * Huffman codes in DEFLATE.
- *
- * @decode_table
- *	The array in which the decode table will be generated.  This array must
- *	have sufficient length; see the definition of the ENOUGH numbers.
- * @lens
- *	An array which provides, for each symbol, the length of the
- *	corresponding codeword in bits, or 0 if the symbol is unused.  This may
- *	alias @decode_table, since nothing is written to @decode_table until all
- *	@lens have been consumed.  All codeword lengths are assumed to be <=
- *	@max_codeword_len but are otherwise considered untrusted.  If they do
- *	not form a valid Huffman code, then the decode table is not built and
- *	%false is returned.
- * @num_syms
- *	The number of symbols in the code, including all unused symbols.
- * @decode_results
- *	An array which gives the incomplete decode result for each symbol.  The
- *	needed values in this array will be combined with codeword lengths to
- *	make the final decode table entries using make_decode_table_entry().
- * @table_bits
- *	The log base-2 of the number of main table entries to use, or the
- *	maximum value if @table_bits_ret != NULL.  Must be LITLEN_TABLEBITS if
- *	@allow_compound is true, or <= LITLEN_SMALL_TABLEBITS if
- *	@table_bits_ret != NULL and @allow_compound is false.
- * @max_codeword_len
- *	The maximum allowed codeword length for this Huffman code.
- *	Must be <= DEFLATE_MAX_CODEWORD_LEN.
- * @sorted_syms
- *	A temporary array of length @num_syms.
- * @table_bits_ret
- *	If non-NULL, indicates the litlen decode table: dynamic table_bits is
- *	enabled, and the actual table_bits value is returned here.  When
- *	compound entries are generated, this is
- *	min(LITLEN_TABLEBITS, max(max_codeword_len, longest_pair)), where
- *	longest_pair is the length of the longest (lit, lit) or fused
- *	(lit, len) codeword pair <= LITLEN_TABLEBITS; otherwise this is
- *	min(@table_bits, LITLEN_SMALL_TABLEBITS, max_codeword_len).
- * @allow_compound
- *	If true (only allowed when @table_bits_ret != NULL), also generate
- *	compound (2-literal and fused literal+length) entries using scratch
- *	space at &decode_table[1U << LITLEN_TABLEBITS].
- *
- * Returns %true if successful; %false if the codeword lengths do not form a
- * valid Huffman code.
+ * Count and sort symbols by increasing codeword length, then symbol value
+ * (equivalently, lexicographic codeword order for a canonical Huffman code).
+ * Writes per-length counts to @len_counts, updates *@max_len to the actual
+ * longest codeword length used, and returns the codespace used out of
+ * 2^(*@max_len).  For an empty code, set the maximum length to 1 to simplify
+ * handling incomplete codes.
  */
-static ATTRIBUTES bool
-ADD_SUFFIX(build_decode_table)(u32 decode_table[],
-			       const u8 lens[],
-			       const unsigned num_syms,
-			       const u32 decode_results[],
-			       unsigned table_bits,
-			       unsigned max_codeword_len,
-			       u16 *sorted_syms,
-			       unsigned *table_bits_ret,
-			       bool allow_compound)
+static forceinline ATTRIBUTES u32
+ADD_SUFFIX(sort_symbols)(const u8 * restrict lens, unsigned num_syms,
+			 unsigned *max_len, u16 * restrict len_counts,
+			 u16 * restrict sorted_syms)
 {
 	union {
 		u16 c[4];
 		u64 w;
 	} part_counts[DEFLATE_MAX_CODEWORD_LEN + 1];
-	/* Initialized only to avoid a gcc -Wmaybe-uninitialized warning */
-	u16 len_counts[DEFLATE_MAX_CODEWORD_LEN + 1] = { 0 };
 	const unsigned part_len = num_syms / 4;
-	unsigned sym;		/* current symbol */
-	unsigned codeword;	/* current codeword, bit-reversed */
-	unsigned len;		/* current codeword length in bits */
-	unsigned count;		/* num codewords remaining with this length */
-	u32 codespace_used;	/* codespace used out of '2^max_codeword_len' */
-	unsigned cur_table_end; /* end index of current table */
-	unsigned subtable_prefix; /* codeword prefix of current subtable */
-	unsigned subtable_start;  /* start index of current subtable */
-	unsigned subtable_bits;   /* log2 of current subtable length */
-	struct litlen_compound_syms cs;
-	u32 *short_lits = NULL;
-	unsigned num_short_lits = 0;
-	unsigned num_short_lensyms = 0;
-	unsigned min_compound_cw_len = LITLEN_TABLEBITS + 1;
-	unsigned max_short_lit_cw_len = 0;
-	unsigned max_short_lensym_cw_len = 0;
-
-	ASSERT(!allow_compound || table_bits_ret != NULL);
+	unsigned max_codeword_len = *max_len;
+	unsigned sym, len, count;
+	u32 codespace_used;
 
 	/*
 	 * Count how many codewords have each length, including 0.
@@ -358,6 +291,191 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 	}
 	for (sym = 4 * part_len; sym < num_syms; sym++)
 		sorted_syms[part_counts[lens[sym]].c[3]++] = sym;
+
+	*max_len = max_codeword_len;
+	return codespace_used;
+}
+
+/*
+ * Validate an incomplete Huffman code (codespace_used < 2^max_codeword_len)
+ * and select the single symbol to replicate across the decode table.
+ *
+ * The DEFLATE RFC explicitly allows the offset code to be incomplete in two
+ * cases: a code containing just 1 codeword, if that codeword has length 1; and
+ * a code containing no codewords.  Note: the list of offset codeword lengths is
+ * always nonempty, but lengths of 0 don't count as codewords.
+ *
+ * The RFC doesn't say whether the same cases are allowed for the litlen and pre
+ * codes.  It's actually impossible for no symbols to be used from these codes;
+ * however, it's technically possible for only one symbol to be used.  zlib
+ * allows 1 codeword for the litlen code, but not the precode.  The RFC also
+ * doesn't say whether, when there is 1 codeword, that codeword is '0' or '1'.
+ * zlib uses '0'.
+ *
+ * We accept what zlib accepts, plus a bit more.  First, we don't treat the
+ * precode more strictly than the litlen and offset codes.  There's no
+ * convincing reason to add a special case for the precode here.
+ *
+ * Second, we just map each allowed incomplete code to a complete code with only
+ * real symbols.  To do this, we choose a symbol, either the used symbol (for
+ * codes with 1 codeword) or an arbitrary symbol (for empty codes), and give it
+ * both codewords '0' and '1'.  zlib instead uses a special ERROR symbol in the
+ * part of the codespace the code doesn't use.  However, having an ERROR symbol
+ * reduces the performance of the Huffman decoder, for no real benefit.  Our
+ * approach also avoids having to decide whether '0' or '1' is correct.
+ *
+ * Like zlib, we still reject all incomplete codes that contain more than 1
+ * codeword or a codeword length greater than 1.
+ */
+static forceinline ATTRIBUTES bool
+ADD_SUFFIX(resolve_incomplete_code)(u32 codespace_used,
+				    unsigned max_codeword_len,
+				    const u16 *sorted_syms,
+				    unsigned *sym_ret)
+{
+	if (codespace_used == 0) {
+		*sym_ret = 0; /* arbitrary */
+	} else {
+		/*
+		 * max_codeword_len is the longest length used, and an
+		 * incomplete code whose codewords all have length 1 has
+		 * exactly 1 codeword.
+		 */
+		if (max_codeword_len != 1)
+			return false;
+		*sym_ret = sorted_syms[0];
+	}
+	ASSERT(max_codeword_len == 1);
+	return true;
+}
+
+/*
+ * Advance to the lexicographically next codeword in a canonical Huffman code
+ * (stored bit-reversed).  @mask must be '(1U << len) - 1', and @codeword must
+ * not equal @mask.
+ *
+ * Normally the codeword must be incremented and then 0's appended to match the
+ * next codeword's length.  Since the codeword is bit-reversed, appending 0's is
+ * a no-op, while incrementing finds the highest-order 0 bit in the codeword,
+ * sets it, and clears all higher-order 1 bits.  Flip the bits with @mask so
+ * bsr32() finds that highest-order 0 bit.
+ */
+static forceinline ATTRIBUTES unsigned
+ADD_SUFFIX(next_codeword)(unsigned codeword, unsigned mask)
+{
+	unsigned bit = 1U << bsr32(codeword ^ mask);
+
+	return (codeword & (bit - 1)) | bit;
+}
+
+/*
+ * Compute the log2 size of a subtable starting at a codeword of length @len
+ * (> @table_bits) with @count remaining codewords of that length.  If fewer
+ * than 2^(len - table_bits) codewords remain, pull in longer codewords until
+ * the subtable is completely filled (always possible for a complete code).
+ */
+static forceinline ATTRIBUTES unsigned
+ADD_SUFFIX(compute_subtable_bits)(unsigned table_bits, unsigned len,
+				  unsigned count, const u16 len_counts[])
+{
+	unsigned subtable_bits = len - table_bits;
+	u32 codespace_used = count;
+
+	while (codespace_used < (1U << subtable_bits)) {
+		subtable_bits++;
+		codespace_used = (codespace_used << 1) +
+				 len_counts[table_bits + subtable_bits];
+	}
+	return subtable_bits;
+}
+
+/*
+ * Build a table for fast decoding of symbols from a Huffman code.  As input,
+ * this function takes the codeword length of each symbol which may be used in
+ * the code.  As output, it produces a decode table for the canonical Huffman
+ * code described by the codeword lengths.  The decode table is built with the
+ * assumption that it will be indexed with "bit-reversed" codewords, where the
+ * low-order bit is the first bit of the codeword.  This format is used for all
+ * Huffman codes in DEFLATE.
+ *
+ * @decode_table
+ *	The array in which the decode table will be generated.  This array must
+ *	have sufficient length; see the definition of the ENOUGH numbers.
+ * @lens
+ *	An array which provides, for each symbol, the length of the
+ *	corresponding codeword in bits, or 0 if the symbol is unused.  This may
+ *	alias @decode_table, since nothing is written to @decode_table until all
+ *	@lens have been consumed.  All codeword lengths are assumed to be <=
+ *	@max_codeword_len but are otherwise considered untrusted.  If they do
+ *	not form a valid Huffman code, then the decode table is not built and
+ *	%false is returned.
+ * @num_syms
+ *	The number of symbols in the code, including all unused symbols.
+ * @decode_results
+ *	An array which gives the incomplete decode result for each symbol.  The
+ *	needed values in this array will be combined with codeword lengths to
+ *	make the final decode table entries using make_decode_table_entry().
+ * @table_bits
+ *	The log base-2 of the number of main table entries to use, or the
+ *	maximum value if @table_bits_ret != NULL.  Must be LITLEN_TABLEBITS if
+ *	@allow_compound is true, or <= LITLEN_SMALL_TABLEBITS if
+ *	@table_bits_ret != NULL and @allow_compound is false.
+ * @max_codeword_len
+ *	The maximum allowed codeword length for this Huffman code.
+ *	Must be <= DEFLATE_MAX_CODEWORD_LEN.
+ * @sorted_syms
+ *	A temporary array of length @num_syms.
+ * @table_bits_ret
+ *	If non-NULL, indicates the litlen decode table: dynamic table_bits is
+ *	enabled, and the actual table_bits value is returned here.  When
+ *	compound entries are generated, this is
+ *	min(LITLEN_TABLEBITS, max(max_codeword_len, longest_pair)), where
+ *	longest_pair is the length of the longest (lit, lit) or fused
+ *	(lit, len) codeword pair <= LITLEN_TABLEBITS; otherwise this is
+ *	min(@table_bits, LITLEN_SMALL_TABLEBITS, max_codeword_len).
+ * @allow_compound
+ *	If true (only allowed when @table_bits_ret != NULL), also generate
+ *	compound (2-literal and fused literal+length) entries using scratch
+ *	space at &decode_table[1U << LITLEN_TABLEBITS].
+ *
+ * Returns %true if successful; %false if the codeword lengths do not form a
+ * valid Huffman code.
+ */
+static ATTRIBUTES bool
+ADD_SUFFIX(build_decode_table)(u32 decode_table[],
+			       const u8 lens[],
+			       const unsigned num_syms,
+			       const u32 decode_results[],
+			       unsigned table_bits,
+			       unsigned max_codeword_len,
+			       u16 *sorted_syms,
+			       unsigned *table_bits_ret,
+			       bool allow_compound)
+{
+	/* Initialized only to avoid a gcc -Wmaybe-uninitialized warning */
+	u16 len_counts[DEFLATE_MAX_CODEWORD_LEN + 1] = { 0 };
+	unsigned sym;		/* current symbol */
+	unsigned codeword;	/* current codeword, bit-reversed */
+	unsigned len;		/* current codeword length in bits */
+	unsigned count;		/* num codewords remaining with this length */
+	u32 codespace_used;	/* codespace used out of '2^max_codeword_len' */
+	unsigned cur_table_end; /* end index of current table */
+	unsigned subtable_prefix; /* codeword prefix of current subtable */
+	unsigned subtable_start;  /* start index of current subtable */
+	unsigned subtable_bits;   /* log2 of current subtable length */
+	struct litlen_compound_syms cs;
+	u32 *short_lits = NULL;
+	unsigned num_short_lits = 0;
+	unsigned num_short_lensyms = 0;
+	unsigned min_compound_cw_len = LITLEN_TABLEBITS + 1;
+	unsigned max_short_lit_cw_len = 0;
+	unsigned max_short_lensym_cw_len = 0;
+
+	ASSERT(!allow_compound || table_bits_ret != NULL);
+
+	codespace_used = ADD_SUFFIX(sort_symbols)(lens, num_syms,
+						  &max_codeword_len, len_counts,
+						  sorted_syms);
 	sorted_syms += len_counts[0]; /* Skip unused symbols */
 
 	/* lens[] is done being used, so we can write to decode_table[] now. */
@@ -380,52 +498,10 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		u32 entry;
 		unsigned i;
 
-		/*
-		 * The DEFLATE RFC explicitly allows the offset code to be
-		 * incomplete in two cases: a code containing just 1 codeword,
-		 * if that codeword has length 1; and a code containing no
-		 * codewords.  Note: the list of offset codeword lengths is
-		 * always nonempty, but lengths of 0 don't count as codewords.
-		 *
-		 * The RFC doesn't say whether the same cases are allowed for
-		 * the litlen and pre codes.  It's actually impossible for no
-		 * symbols to be used from these codes; however, it's
-		 * technically possible for only one symbol to be used.  zlib
-		 * allows 1 codeword for the litlen code, but not the precode.
-		 * The RFC also doesn't say whether, when there is 1 codeword,
-		 * that codeword is '0' or '1'.  zlib uses '0'.
-		 *
-		 * We accept what zlib accepts, plus a bit more.  First, we
-		 * don't treat the precode more strictly than the litlen and
-		 * offset codes.  There's no convincing reason to add a special
-		 * case for the precode here.
-		 *
-		 * Second, we just map each allowed incomplete code to a complete
-		 * code with only real symbols.  To do this, we choose a symbol,
-		 * either the used symbol (for codes with 1 codeword) or an
-		 * arbitrary symbol (for empty codes), and give it both
-		 * codewords '0' and '1'.  zlib instead uses a special ERROR
-		 * symbol in the part of the codespace the code doesn't use.
-		 * However, having an ERROR symbol reduces the performance of
-		 * the Huffman decoder, for no real benefit.  Our approach also
-		 * avoids having to decide whether '0' or '1' is correct.
-		 *
-		 * Like zlib, we still reject all incomplete codes that contain
-		 * more than 1 codeword or a codeword length greater than 1.
-		 */
-		if (codespace_used == 0) {
-			sym = 0; /* arbitrary */
-		} else {
-			/*
-			 * max_codeword_len is the longest length used, and an
-			 * incomplete code whose codewords all have length 1 has
-			 * exactly 1 codeword.
-			 */
-			if (max_codeword_len != 1)
-				return false;
-			sym = sorted_syms[0];
-		}
-		ASSERT(max_codeword_len == 1);
+		if (!ADD_SUFFIX(resolve_incomplete_code)(codespace_used,
+							 max_codeword_len,
+							 sorted_syms, &sym))
+			return false;
 		if (table_bits_ret != NULL) {
 			table_bits = 1;
 			*table_bits_ret = 1;
@@ -655,7 +731,6 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 
 		/* Process all 'count' codewords with length 'len' bits. */
 		do {
-			unsigned bit;
 			u32 entry;
 
 			/*
@@ -727,24 +802,8 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 				}
 				return true;
 			}
-			/*
-			 * To advance to the lexicographically next codeword in
-			 * the canonical code, the codeword must be incremented,
-			 * then 0's must be appended to the codeword as needed
-			 * to match the next codeword's length.
-			 *
-			 * Since the codeword is bit-reversed, appending 0's is
-			 * a no-op.  However, incrementing it is nontrivial.  To
-			 * do so efficiently, use the 'bsr' instruction to find
-			 * the last (highest order) 0 bit in the codeword, set
-			 * it, and clear any later (higher order) 1 bits.  But
-			 * 'bsr' actually finds the highest order 1 bit, so to
-			 * use it first flip all bits in the codeword by XOR'ing
-			 * it with (1U << len) - 1 == cur_table_end - 1.
-			 */
-			bit = 1U << bsr32(codeword ^ (cur_table_end - 1));
-			codeword &= bit - 1;
-			codeword |= bit;
+			codeword = ADD_SUFFIX(next_codeword)(codeword,
+							     cur_table_end - 1);
 		} while (--count);
 
 		/*
@@ -794,7 +853,6 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		u32 entry;
 		unsigned i;
 		unsigned stride;
-		unsigned bit;
 
 		/*
 		 * Start a new subtable if the first 'table_bits' bits of the
@@ -803,24 +861,9 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		if ((codeword & ((1U << table_bits) - 1)) != subtable_prefix) {
 			subtable_prefix = (codeword & ((1U << table_bits) - 1));
 			subtable_start = cur_table_end;
-			/*
-			 * Calculate the subtable length.  If the codeword has
-			 * length 'table_bits + n', then the subtable needs
-			 * '2^n' entries.  But it may need more; if fewer than
-			 * '2^n' codewords of length 'table_bits + n' remain,
-			 * then the length will need to be incremented to bring
-			 * in longer codewords until the subtable can be
-			 * completely filled.  Note that because the Huffman
-			 * code is complete, it will always be possible to fill
-			 * the subtable eventually.
-			 */
-			subtable_bits = len - table_bits;
-			codespace_used = count;
-			while (codespace_used < (1U << subtable_bits)) {
-				subtable_bits++;
-				codespace_used = (codespace_used << 1) +
-					len_counts[table_bits + subtable_bits];
-			}
+			subtable_bits = ADD_SUFFIX(compute_subtable_bits)(
+						table_bits, len, count,
+						len_counts);
 			cur_table_end = subtable_start + (1U << subtable_bits);
 
 			/*
@@ -847,9 +890,8 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 		/* Advance to the next codeword. */
 		if (codeword == (1U << len) - 1) /* last codeword (all 1's)? */
 			return true;
-		bit = 1U << bsr32(codeword ^ ((1U << len) - 1));
-		codeword &= bit - 1;
-		codeword |= bit;
+		codeword = ADD_SUFFIX(next_codeword)(codeword,
+						     (1U << len) - 1);
 		count--;
 		while (count == 0)
 			count = len_counts[++len];
