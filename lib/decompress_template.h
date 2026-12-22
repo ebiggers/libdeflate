@@ -744,9 +744,10 @@ static NOINLINE ATTRIBUTES bool
 ADD_SUFFIX(build_litlen_decode_table)(
 		struct libdeflate_decompressor *d,
 		unsigned num_litlen_syms,
+		bool is_dynamic,
 		const struct offset_short_syms *offset_syms)
 {
-	const bool allow_compound = offset_syms != NULL;
+	bool allow_compound = offset_syms != NULL;
 	const u8 * const lens = d->u.l.lens;
 	u8 * const totals = d->u.fast.totals;
 	struct litlen_step * const steps = d->u.fast.steps;
@@ -754,9 +755,8 @@ ADD_SUFFIX(build_litlen_decode_table)(
 	u16 *sorted_syms = d->sorted_syms;
 	/* Initialized only to avoid a gcc -Wmaybe-uninitialized warning */
 	u16 len_counts[DEFLATE_MAX_CODEWORD_LEN + 1] = { 0 };
-	const unsigned max_table_bits = allow_compound ?
-					(unsigned)LITLEN_TABLEBITS :
-					(unsigned)LITLEN_SMALL_TABLEBITS;
+	const unsigned eob_len = lens[DEFLATE_END_OF_BLOCK];
+	unsigned max_table_bits;
 	unsigned table_bits;
 	unsigned max_codeword_len = DEFLATE_MAX_LITLEN_CODEWORD_LEN;
 	unsigned sym;
@@ -795,6 +795,39 @@ ADD_SUFFIX(build_litlen_decode_table)(
 	sorted_syms += len_counts[0]; /* Skip unused symbols */
 
 	/* lens[] is done being used, so we can write to d->u.fast now. */
+
+	/*
+	 * For small dynamic blocks inside a larger output buffer, avoid
+	 * building a full 12-bit compound table.  Require eob_len + 1 >=
+	 * max_codeword_len so an artificially short EOB codeword never triggers
+	 * this heuristic and no cap here can push codewords into subtables.
+	 *
+	 * With at least COMPOUND_LITLEN_EOB_MIN_SYMS used symbols, disable
+	 * compound entries below COMPOUND_LITLEN_MIN_EOB_LEN (leaving
+	 * table_bits at max_codeword_len) and otherwise cap max_table_bits at
+	 * eob_len + 1 (limiting eob_len == 10 to 11 bits on 64-bit).
+	 *
+	 * With fewer used symbols (e.g. DNA or numeric CSV), even huge blocks
+	 * have a short EOB codeword, so keep compound entries enabled.  Still
+	 * cap max_table_bits at eob_len + 4 so repeated tiny blocks do not
+	 * build a 12-bit table for rare pairs, while preserving 2-literal pairs
+	 * such as 4+5 bits for uniform 16-symbol alphabets (eob_len == 5).
+	 */
+	max_table_bits = allow_compound ? (unsigned)LITLEN_TABLEBITS :
+					  (unsigned)LITLEN_SMALL_TABLEBITS;
+	if (is_dynamic && eob_len + 1U >= max_codeword_len) {
+		if (num_litlen_syms - len_counts[0] >=
+		    COMPOUND_LITLEN_EOB_MIN_SYMS) {
+			if (eob_len < COMPOUND_LITLEN_MIN_EOB_LEN) {
+				allow_compound = false;
+				max_table_bits = LITLEN_SMALL_TABLEBITS;
+			} else if (eob_len + 1U < max_table_bits) {
+				max_table_bits = eob_len + 1U;
+			}
+		} else if (eob_len + 4U < max_table_bits) {
+			max_table_bits = eob_len + 4U;
+		}
+	}
 
 	if (unlikely(codespace_used > (1U << max_codeword_len)))
 		return false;
@@ -1971,7 +2004,9 @@ next_block:
 				d, num_litlen_syms, num_offset_syms,
 				short_offsets));
 		SAFETY_CHECK(ADD_SUFFIX(build_litlen_decode_table)(
-				d, num_litlen_syms, short_offsets));
+				d, num_litlen_syms,
+				block_type == DEFLATE_BLOCKTYPE_DYNAMIC_HUFFMAN,
+				short_offsets));
 	}
 have_decode_tables:
 	simple = !d->litlen_has_whole_match;

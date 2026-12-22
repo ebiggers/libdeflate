@@ -3181,7 +3181,8 @@ test_static_table_cache(const struct guarded_buffers *gb)
 
 /*
  * Exercise deep litlen subtables (up to 15-bit codewords) behind an 11- or
- * 12-bit main table, with an artificially short EOB codeword (eob_len == 2).
+ * 12-bit main table, with an artificially short EOB codeword (eob_len == 2),
+ * so the EOB-based small-block heuristic does not apply.
  */
 static void
 test_deep_litlen_subtables(struct libdeflate_decompressor *d,
@@ -4263,6 +4264,9 @@ test_subtables_all_fastloops(struct libdeflate_decompressor *d,
  *  2. An invalid match offset in a non-compound dynamic block on a large buffer.
  *  3. A 2-literal-only dynamic block (only short literals, no whole matches)
  *     decoded into a > 40 KiB buffer.
+ *  4. A large (> 40 KiB) dynamic block with a tiny alphabet (8 symbols) and a
+ *     short EOB codeword (eob_len == 7), exercising the small-alphabet path of
+ *     the EOB-based heuristic.
  */
 static void
 test_simple_fastloop_large_buffer(struct libdeflate_decompressor *d,
@@ -4372,6 +4376,61 @@ test_simple_fastloop_large_buffer(struct libdeflate_decompressor *d,
 			emit_literal(&os, litlen_lens, litlen_cws,
 				     bases[(i * 7 + (i >> 3)) & 3],
 				     expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	/*
+	 * 4. Large block (> 40 KiB) with a tiny alphabet (8 symbols) and a
+	 *    short EOB codeword (eob_len == 7), including short whole-matchable
+	 *    lengths, checked against zlib.  Exercises the small-alphabet path
+	 *    of the EOB-based heuristic (compound entries stay enabled, capped
+	 *    at eob_len + 4 = 11 bits).
+	 *    Sum: 1/2 + 1/4 + 1/8 + 1/16 + 1/32 + 1/64 + 2/128 = 1.
+	 */
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		litlen_lens['A'] = 1;
+		litlen_lens['C'] = 2;
+		litlen_lens['G'] = 3;
+		litlen_lens['T'] = 4;
+		litlen_lens[257] = 5;	/* len 3 */
+		litlen_lens[258] = 6;	/* len 4 */
+		litlen_lens[259] = 7;	/* len 5 */
+		litlen_lens[EOB_SYM] = 7;
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		offset_lens[13] = 1;
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 200; i++) {
+			static const u8 bases[4] = { 'A', 'C', 'G', 'T' };
+
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     bases[i & 3], expected_out, &out_pos);
+		}
+		while (out_pos + 16 < 40000) {
+			static const u8 bases[4] = { 'A', 'C', 'G', 'T' };
+
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     bases[(out_pos * 5) & 3], expected_out,
+				     &out_pos);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws, 4, 128,
+				   expected_out, &out_pos);
 		}
 		emit_eob(&os, litlen_lens, litlen_cws);
 		ASSERT(flush_bits(&os));

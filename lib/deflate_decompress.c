@@ -377,6 +377,24 @@ do {									\
  */
 #define COMPOUND_LITLEN_MIN_OUT_BYTES	8192
 
+/*
+ * Heuristics for small dynamic Huffman blocks inside a larger output buffer.
+ * Because EOB occurs once per block, its codeword length approximates
+ * log2(block_symbols).  When eob_len + 1 >= max_codeword_len (excluding
+ * artificially short EOB codewords):
+ *
+ *	- If the block has at least COMPOUND_LITLEN_EOB_MIN_SYMS used symbols,
+ *	  skip compound entries when eob_len < COMPOUND_LITLEN_MIN_EOB_LEN, and
+ *	  otherwise cap max_table_bits at eob_len + 1 (limiting eob_len == 10
+ *	  to 11 bits on 64-bit).
+ *	- If the block has fewer used symbols (e.g. DNA or numeric CSV, where
+ *	  even huge blocks have eob_len of 7-9), keep compound entries enabled
+ *	  but cap max_table_bits at eob_len + 4 so repeated tiny blocks do not
+ *	  build a full 12-bit table for rare pairs.
+ */
+#define COMPOUND_LITLEN_MIN_EOB_LEN	10
+#define COMPOUND_LITLEN_EOB_MIN_SYMS	32
+
 /*****************************************************************************
  *                              Huffman decoding                             *
  *****************************************************************************/
@@ -437,10 +455,13 @@ do {									\
  * to LITLEN_SMALL_TABLEBITS (11) bits otherwise.  Compound entries are
  * generated only when enough input and output space remains for the fastloop to
  * amortize the extra work (see COMPOUND_LITLEN_MIN_OUT_BYTES), and only when at
- * least one pair fits.  When compound entries are generated, the main table is
- * made just large enough to hold all of them and the longest codeword, up to
- * LITLEN_TABLEBITS bits.  Whether compound entries are generated affects
- * performance only, not correctness, as the generic loop supports them too.
+ * least one pair fits.  For small dynamic blocks (detected via the EOB codeword
+ * length), compound entries may be skipped or restricted to a smaller main
+ * table; see COMPOUND_LITLEN_MIN_EOB_LEN.  When compound entries are generated,
+ * the main table is made just large enough to hold all of them and the longest
+ * codeword, up to that limit (at most LITLEN_TABLEBITS bits).  Whether compound
+ * entries are generated affects performance only, not correctness, as the
+ * generic loop supports them too.
  *
  * Compound entries are filled in as part of build_litlen_decode_table()'s
  * incremental table doubling.  See build_litlen_decode_table() and
@@ -482,6 +503,10 @@ do {									\
  * compound pair <= LITLEN_TABLEBITS bits.  PRECODE_TABLEBITS and
  * OFFSET_TABLEBITS are smaller, so going dynamic there isn't as useful, and
  * OFFSET_TABLEBITS=8 is useful as mentioned above.
+ *
+ * For dynamic blocks, the EOB codeword length can also suppress compound
+ * entries or limit the compound table size; see build_litlen_decode_table().
+ *
  * Each TABLEBITS value has a corresponding ENOUGH value that gives the
  * worst-case maximum number of decode table entries (including the main table
  * and all subtables for precode and offset, or just subtables for litlen's SoA
@@ -502,11 +527,14 @@ do {									\
 #  define LITLEN_TABLEBITS	11
 #endif
 /*
- * Worst-case number of litlen subtable entries when subtables are needed
- * (table_bits >= LITLEN_SMALL_TABLEBITS).  The worst case occurs at
- * table_bits == 11: enough.py 288 11 15 = 2342, so 2342 - 2048 = 294 subtable
- * entries (vs. 286 at 12).  This also exceeds DEFLATE_NUM_LITERALS (256), so
- * build_litlen_decode_table() can alias short_lits[] to subtables[].
+ * Worst-case number of litlen subtable entries.  Subtables only exist when
+ * table_bits >= LITLEN_SMALL_TABLEBITS (11): the EOB-based compound limits only
+ * apply when eob_len + 1 >= max_codeword_len and always keep max_table_bits >=
+ * eob_len + 1, so they never push codewords into subtables.  The worst case
+ * therefore remains at table_bits == 11: enough.py 288 11 15 = 2342, so
+ * 2342 - 2048 = 294 subtable entries (vs. 286 at 12).  This also exceeds
+ * DEFLATE_NUM_LITERALS (256), so build_litlen_decode_table() can alias
+ * short_lits[] to subtables[].
  */
 #define LITLEN_SUBTABLE_ENOUGH	294
 #define OFFSET_TABLEBITS	8
