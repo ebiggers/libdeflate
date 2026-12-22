@@ -909,6 +909,13 @@ static const u32 offset_decode_results[] = {
 #undef ENTRY
 };
 
+/* Cached state of the static Huffman decode tables in 'd'. */
+enum static_codes_state {
+	STATIC_CODES_NONE = 0,
+	STATIC_CODES_SMALL,
+	STATIC_CODES_COMPOUND,
+};
+
 /*
  * The main DEFLATE decompressor structure.  Since libdeflate only supports
  * full-buffer decompression, this structure doesn't store the entire
@@ -950,7 +957,7 @@ struct libdeflate_decompressor {
 	/* used only during build_decode_table() */
 	u16 sorted_syms[DEFLATE_MAX_NUM_SYMS];
 
-	bool static_codes_loaded;
+	u8 static_codes_state;
 	unsigned litlen_tablebits;
 
 	/* The free() function for this struct, chosen at allocation time */
@@ -1107,7 +1114,7 @@ libdeflate_alloc_decompressor_ex(const struct libdeflate_options *options)
 	 * Note that only certain parts of the decompressor actually must be
 	 * initialized here:
 	 *
-	 * - 'static_codes_loaded' must be initialized to false.
+	 * - 'static_codes_state' must be initialized to STATIC_CODES_NONE (0).
 	 *
 	 * - The first half of the main portion of each decode table must be
 	 *   initialized to any value, to avoid reading from uninitialized

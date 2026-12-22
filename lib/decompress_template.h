@@ -1611,7 +1611,7 @@ next_block:
 		STATIC_ASSERT(DEFLATE_NUM_PRECODE_SYMS == 4 + BITMASK(4));
 		num_explicit_precode_lens = 4 + ((bitbuf >> 13) & BITMASK(4));
 
-		d->static_codes_loaded = false;
+		d->static_codes_state = STATIC_CODES_NONE;
 
 		/*
 		 * Read the precode codeword lengths (up to 19 * 3 == 57 bits).
@@ -1815,10 +1815,10 @@ next_block:
 		bitbuf >>= 3; /* for BTYPE and BFINAL */
 		bitsleft -= 3;
 
-		if (d->static_codes_loaded)
+		if (d->static_codes_state >= STATIC_CODES_SMALL)
 			goto have_decode_tables;
 
-		d->static_codes_loaded = true;
+		d->static_codes_state = STATIC_CODES_SMALL;
 
 		STATIC_ASSERT(DEFLATE_NUM_LITLEN_SYMS == 288);
 		STATIC_ASSERT(DEFLATE_NUM_OFFSET_SYMS == 32);
@@ -1852,7 +1852,7 @@ next_block:
 	 * regardless.  Hence the static litlen table, including its
 	 * table_bits of 9, is the same regardless of 'allow_compound', which is
 	 * what allows it to be reused across blocks and calls via
-	 * d->static_codes_loaded.)
+	 * d->static_codes_state.)
 	 */
 	STATIC_ASSERT(COMPOUND_LITLEN_MIN_OUT_BYTES >
 		      FASTLOOP_MAX_BYTES_WRITTEN);
