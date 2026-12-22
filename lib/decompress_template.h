@@ -390,68 +390,213 @@ ADD_SUFFIX(compute_subtable_bits)(unsigned table_bits, unsigned len,
 }
 
 /*
- * Build a table for fast decoding of symbols from a Huffman code.  As input,
- * this function takes the codeword length of each symbol which may be used in
- * the code.  As output, it produces a decode table for the canonical Huffman
- * code described by the codeword lengths.  The decode table is built with the
- * assumption that it will be indexed with "bit-reversed" codewords, where the
- * low-order bit is the first bit of the codeword.  This format is used for all
- * Huffman codes in DEFLATE.
+ * Build a table for fast decoding of symbols from a precode or offset Huffman
+ * code, indexed with bit-reversed codewords (LSB first).
  *
  * @decode_table
- *	The array in which the decode table will be generated.  This array must
- *	have sufficient length; see the definition of the ENOUGH numbers.
+ *	The array in which the decode table will be generated.  Must have
+ *	sufficient length (see the ENOUGH constants).
  * @lens
- *	An array which provides, for each symbol, the length of the
- *	corresponding codeword in bits, or 0 if the symbol is unused.  This may
- *	alias @decode_table, since nothing is written to @decode_table until all
- *	@lens have been consumed.  All codeword lengths are assumed to be <=
- *	@max_codeword_len but are otherwise considered untrusted.  If they do
- *	not form a valid Huffman code, then the decode table is not built and
- *	%false is returned.
+ *	Codeword lengths for each symbol, or 0 if unused.  May alias
+ *	@decode_table, since nothing is written to @decode_table until all
+ *	@lens have been consumed.  All lengths are assumed to be <=
+ *	@max_codeword_len but are otherwise untrusted; returns %false if they
+ *	do not form a valid Huffman code.
  * @num_syms
- *	The number of symbols in the code, including all unused symbols.
+ *	Number of symbols in the code, including unused symbols.
  * @decode_results
- *	An array which gives the incomplete decode result for each symbol.  The
- *	needed values in this array will be combined with codeword lengths to
- *	make the final decode table entries using make_decode_table_entry().
+ *	Static part of each symbol's decode table entry, combined with codeword
+ *	length via make_decode_table_entry().
  * @table_bits
- *	The log base-2 of the number of main table entries to use, or the
- *	maximum value if @table_bits_ret != NULL.  Must be LITLEN_TABLEBITS if
- *	@allow_compound is true, or <= LITLEN_SMALL_TABLEBITS if
- *	@table_bits_ret != NULL and @allow_compound is false.
+ *	Log2 of the number of main table entries.
  * @max_codeword_len
- *	The maximum allowed codeword length for this Huffman code.
- *	Must be <= DEFLATE_MAX_CODEWORD_LEN.
+ *	Maximum allowed codeword length (<= DEFLATE_MAX_CODEWORD_LEN).
  * @sorted_syms
- *	A temporary array of length @num_syms.
- * @table_bits_ret
- *	If non-NULL, indicates the litlen decode table: dynamic table_bits is
- *	enabled, and the actual table_bits value is returned here.  When
- *	compound entries are generated, this is
- *	min(LITLEN_TABLEBITS, max(max_codeword_len, longest_pair)), where
- *	longest_pair is the length of the longest (lit, lit) or fused
- *	(lit, len) codeword pair <= LITLEN_TABLEBITS; otherwise this is
- *	min(@table_bits, LITLEN_SMALL_TABLEBITS, max_codeword_len).
- * @allow_compound
- *	If true (only allowed when @table_bits_ret != NULL), also generate
- *	compound (2-literal and fused literal+length) entries using scratch
- *	space at &decode_table[1U << LITLEN_TABLEBITS].
- *
- * Returns %true if successful; %false if the codeword lengths do not form a
- * valid Huffman code.
+ *	Temporary array of length @num_syms.
  */
 static ATTRIBUTES bool
 ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			       const u8 lens[],
 			       const unsigned num_syms,
 			       const u32 decode_results[],
-			       unsigned table_bits,
+			       const unsigned table_bits,
 			       unsigned max_codeword_len,
-			       u16 *sorted_syms,
-			       unsigned *table_bits_ret,
-			       bool allow_compound)
+			       u16 *sorted_syms)
 {
+	/* Initialized only to avoid a gcc -Wmaybe-uninitialized warning */
+	u16 len_counts[DEFLATE_MAX_CODEWORD_LEN + 1] = { 0 };
+	unsigned sym;		/* current symbol */
+	unsigned codeword;	/* current codeword, bit-reversed */
+	unsigned len;		/* current codeword length in bits */
+	unsigned count;		/* num codewords remaining with this length */
+	u32 codespace_used;	/* codespace used out of '2^max_codeword_len' */
+	unsigned cur_table_end; /* end index of current table */
+	unsigned subtable_prefix; /* codeword prefix of current subtable */
+	unsigned subtable_start;  /* start index of current subtable */
+	unsigned subtable_bits;   /* log2 of current subtable length */
+
+	codespace_used = ADD_SUFFIX(sort_symbols)(lens, num_syms,
+						  &max_codeword_len, len_counts,
+						  sorted_syms);
+	sorted_syms += len_counts[0]; /* Skip unused symbols */
+
+	/* lens[] is done being used, so we can write to decode_table[] now. */
+
+	/* overfull code? */
+	if (unlikely(codespace_used > (1U << max_codeword_len)))
+		return false;
+
+	/* incomplete code? */
+	if (unlikely(codespace_used < (1U << max_codeword_len))) {
+		u32 entry;
+		unsigned i;
+
+		if (!ADD_SUFFIX(resolve_incomplete_code)(codespace_used,
+							 max_codeword_len,
+							 sorted_syms, &sym))
+			return false;
+		entry = make_decode_table_entry(decode_results, sym, 1);
+		for (i = 0; i < (1U << table_bits); i++)
+			decode_table[i] = entry;
+		return true;
+	}
+
+	/*
+	 * The lengths form a complete code.  Enumerate codewords in
+	 * lexicographic order and fill the table via incremental doubling: at
+	 * length 'len', treat the table as having 2^len entries so each
+	 * codeword needs one store, then double and copy the first half to the
+	 * second half each time 'len' increases.  This replaces strided stores
+	 * (caused by bit-reversed codewords) with contiguous memcpy()s.
+	 */
+	codeword = 0;
+	len = 1;
+	while ((count = len_counts[len]) == 0)
+		len++;
+	cur_table_end = 1U << len;
+	while (len <= table_bits) {
+		do {
+			u32 entry;
+
+			sym = *sorted_syms++;
+			entry = make_decode_table_entry(decode_results,
+							sym, len);
+			decode_table[codeword] = entry;
+
+			if (codeword == cur_table_end - 1) {
+				for (; len < table_bits; len++) {
+					memcpy(&decode_table[cur_table_end],
+					       decode_table,
+					       cur_table_end *
+						sizeof(decode_table[0]));
+					cur_table_end <<= 1;
+				}
+				return true;
+			}
+			codeword = ADD_SUFFIX(next_codeword)(codeword,
+							     cur_table_end - 1);
+		} while (--count);
+
+		for (;;) {
+			if (++len <= table_bits) {
+				memcpy(&decode_table[cur_table_end],
+				       decode_table,
+				       cur_table_end * sizeof(decode_table[0]));
+				cur_table_end <<= 1;
+			}
+			count = len_counts[len];
+			if (count != 0)
+				break;
+		}
+	}
+
+	/* Process codewords with len > table_bits.  These require subtables. */
+	cur_table_end = 1U << table_bits;
+	subtable_prefix = ~0U;
+	subtable_start = 0;
+	for (;;) {
+		u32 entry;
+		unsigned i;
+		unsigned stride;
+
+		if ((codeword & ((1U << table_bits) - 1)) != subtable_prefix) {
+			subtable_prefix = codeword & ((1U << table_bits) - 1);
+			subtable_start = cur_table_end;
+			subtable_bits = ADD_SUFFIX(compute_subtable_bits)(
+						table_bits, len, count,
+						len_counts);
+			cur_table_end = subtable_start + (1U << subtable_bits);
+
+			decode_table[subtable_prefix] =
+				((u32)subtable_start << 16) |
+				HUFFDEC_EXCEPTIONAL |
+				HUFFDEC_SUBTABLE_POINTER |
+				(subtable_bits << 8) | table_bits;
+		}
+
+		entry = make_decode_table_entry(decode_results, *sorted_syms++,
+						len - table_bits);
+		i = subtable_start + (codeword >> table_bits);
+		stride = 1U << (len - table_bits);
+		do {
+			decode_table[i] = entry;
+			i += stride;
+		} while (i < cur_table_end);
+
+		if (codeword == (1U << len) - 1)
+			return true;
+		codeword = ADD_SUFFIX(next_codeword)(codeword,
+						     (1U << len) - 1);
+		count--;
+		while (count == 0)
+			count = len_counts[++len];
+	}
+}
+
+/* Build the decode table for the precode.  */
+static NOINLINE ATTRIBUTES bool
+ADD_SUFFIX(build_precode_decode_table)(struct libdeflate_decompressor *d)
+{
+	/* When you change TABLEBITS, you must change ENOUGH, and vice versa! */
+	STATIC_ASSERT(PRECODE_TABLEBITS == 7 && PRECODE_ENOUGH == 128);
+
+	STATIC_ASSERT(ARRAY_LEN(precode_decode_results) ==
+		      DEFLATE_NUM_PRECODE_SYMS);
+	STATIC_ASSERT(DEFLATE_MAX_PRE_CODEWORD_LEN < BITBUF_NBITS);
+
+	return ADD_SUFFIX(build_decode_table)(d->u.l.precode_decode_table,
+					      d->u.precode_lens,
+					      DEFLATE_NUM_PRECODE_SYMS,
+					      precode_decode_results,
+					      PRECODE_TABLEBITS,
+					      DEFLATE_MAX_PRE_CODEWORD_LEN,
+					      d->sorted_syms);
+}
+
+/*
+ * Build the decode table for the literal/length code.
+ *
+ * The overall flow mirrors build_decode_table() -- sorting symbols, validating
+ * codespace, filling the main table by incremental doubling, and building
+ * subtables -- and reuses the same forceinline helpers (sort_symbols(),
+ * resolve_incomplete_code(), next_codeword(), compute_subtable_bits()).  It is
+ * kept separate because the litlen table uses dynamic table_bits and overlays
+ * compound 2-symbol entries during incremental doubling, and will diverge
+ * further when the litlen main table moves to a separate entry layout.
+ */
+static NOINLINE ATTRIBUTES bool
+ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
+				      unsigned num_litlen_syms,
+				      bool allow_compound)
+{
+	u32 * const decode_table = d->u.litlen_decode_table;
+	const u8 * const lens = d->u.l.lens;
+	const unsigned num_syms = num_litlen_syms;
+	const u32 * const decode_results = litlen_decode_results;
+	unsigned table_bits = allow_compound ? LITLEN_TABLEBITS :
+					       LITLEN_SMALL_TABLEBITS;
+	unsigned max_codeword_len = DEFLATE_MAX_LITLEN_CODEWORD_LEN;
+	u16 *sorted_syms = d->sorted_syms;
 	/* Initialized only to avoid a gcc -Wmaybe-uninitialized warning */
 	u16 len_counts[DEFLATE_MAX_CODEWORD_LEN + 1] = { 0 };
 	unsigned sym;		/* current symbol */
@@ -471,7 +616,28 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 	unsigned max_short_lit_cw_len = 0;
 	unsigned max_short_lensym_cw_len = 0;
 
-	ASSERT(!allow_compound || table_bits_ret != NULL);
+	/* When you change TABLEBITS, you must change ENOUGH, and vice versa! */
+	STATIC_ASSERT(LITLEN_TABLEBITS == 12 && LITLEN_ENOUGH == 4382);
+	STATIC_ASSERT(LITLEN_SMALL_TABLEBITS == 11 && 2342 <= LITLEN_ENOUGH);
+	/*
+	 * Uses the space past the 2^LITLEN_TABLEBITS main table entries as
+	 * scratch space for up to DEFLATE_NUM_LITERALS 'short_lits' entries
+	 * when generating compound entries.
+	 */
+	STATIC_ASSERT(LITLEN_ENOUGH - (1U << LITLEN_TABLEBITS) >=
+		      DEFLATE_NUM_LITERALS);
+
+	STATIC_ASSERT(ARRAY_LEN(litlen_decode_results) ==
+		      DEFLATE_NUM_LITLEN_SYMS);
+	STATIC_ASSERT(LENGTH_MAXBITS < BITBUF_NBITS);
+
+	/*
+	 * For single-literal entries, the remaining codeword length in bits
+	 * 11-8 must not reach HUFFDEC_DOUBLE_LITERAL, since
+	 * WRITE_FASTLOOP_LITERALS() relies on that bit being clear.
+	 */
+	STATIC_ASSERT((DEFLATE_MAX_LITLEN_CODEWORD_LEN << 8) <
+		      HUFFDEC_DOUBLE_LITERAL);
 
 	codespace_used = ADD_SUFFIX(sort_symbols)(lens, num_syms,
 						  &max_codeword_len, len_counts,
@@ -502,10 +668,8 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 							 max_codeword_len,
 							 sorted_syms, &sym))
 			return false;
-		if (table_bits_ret != NULL) {
-			table_bits = 1;
-			*table_bits_ret = 1;
-		}
+		table_bits = 1;
+		d->litlen_tablebits = 1;
 		entry = make_decode_table_entry(decode_results, sym, 1);
 		for (i = 0; i < (1U << table_bits); i++)
 			decode_table[i] = entry;
@@ -572,7 +736,7 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 	len = 1;
 	while ((count = len_counts[len]) == 0)
 		len++;
-	if (table_bits_ret != NULL) {
+	{
 		ASSERT(table_bits <= LITLEN_TABLEBITS);
 
 		if (allow_compound) {
@@ -720,7 +884,7 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 			ASSERT(table_bits <= LITLEN_SMALL_TABLEBITS);
 			table_bits = MIN(table_bits, max_codeword_len);
 		}
-		*table_bits_ret = table_bits;
+		d->litlen_tablebits = table_bits;
 	}
 	cur_table_end = 1U << len;
 	while (len <= table_bits) {
@@ -847,7 +1011,7 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 
 	/* Process codewords with len > table_bits.  These require subtables. */
 	cur_table_end = 1U << table_bits;
-	subtable_prefix = -1;
+	subtable_prefix = ~0U;
 	subtable_start = 0;
 	for (;;) {
 		u32 entry;
@@ -898,72 +1062,9 @@ ADD_SUFFIX(build_decode_table)(u32 decode_table[],
 	}
 }
 
-/* Build the decode table for the precode.  */
-static ATTRIBUTES bool
-ADD_SUFFIX(build_precode_decode_table)(struct libdeflate_decompressor *d)
-{
-	/* When you change TABLEBITS, you must change ENOUGH, and vice versa! */
-	STATIC_ASSERT(PRECODE_TABLEBITS == 7 && PRECODE_ENOUGH == 128);
-
-	STATIC_ASSERT(ARRAY_LEN(precode_decode_results) ==
-		      DEFLATE_NUM_PRECODE_SYMS);
-	STATIC_ASSERT(DEFLATE_MAX_PRE_CODEWORD_LEN < BITBUF_NBITS);
-
-	return ADD_SUFFIX(build_decode_table)(d->u.l.precode_decode_table,
-					      d->u.precode_lens,
-					      DEFLATE_NUM_PRECODE_SYMS,
-					      precode_decode_results,
-					      PRECODE_TABLEBITS,
-					      DEFLATE_MAX_PRE_CODEWORD_LEN,
-					      d->sorted_syms,
-					      NULL,
-					      false);
-}
-
-/* Build the decode table for the literal/length code.  */
-static ATTRIBUTES bool
-ADD_SUFFIX(build_litlen_decode_table)(struct libdeflate_decompressor *d,
-				      unsigned num_litlen_syms,
-				      bool allow_compound)
-{
-	/* When you change TABLEBITS, you must change ENOUGH, and vice versa! */
-	STATIC_ASSERT(LITLEN_TABLEBITS == 12 && LITLEN_ENOUGH == 4382);
-	STATIC_ASSERT(LITLEN_SMALL_TABLEBITS == 11 && 2342 <= LITLEN_ENOUGH);
-	/*
-	 * build_decode_table() uses the space past the 2^LITLEN_TABLEBITS main
-	 * table entries as scratch space for up to DEFLATE_NUM_LITERALS
-	 * 'short_lits' entries when generating compound entries.
-	 */
-	STATIC_ASSERT(LITLEN_ENOUGH - (1U << LITLEN_TABLEBITS) >=
-		      DEFLATE_NUM_LITERALS);
-
-	STATIC_ASSERT(ARRAY_LEN(litlen_decode_results) ==
-		      DEFLATE_NUM_LITLEN_SYMS);
-	STATIC_ASSERT(LENGTH_MAXBITS < BITBUF_NBITS);
-
-	/*
-	 * For single-literal entries, the remaining codeword length in bits
-	 * 11-8 must not reach HUFFDEC_DOUBLE_LITERAL, since
-	 * WRITE_FASTLOOP_LITERALS() relies on that bit being clear.
-	 */
-	STATIC_ASSERT((DEFLATE_MAX_LITLEN_CODEWORD_LEN << 8) <
-		      HUFFDEC_DOUBLE_LITERAL);
-
-	return ADD_SUFFIX(build_decode_table)(d->u.litlen_decode_table,
-					      d->u.l.lens,
-					      num_litlen_syms,
-					      litlen_decode_results,
-					      allow_compound ?
-						LITLEN_TABLEBITS :
-						LITLEN_SMALL_TABLEBITS,
-					      DEFLATE_MAX_LITLEN_CODEWORD_LEN,
-					      d->sorted_syms,
-					      &d->litlen_tablebits,
-					      allow_compound);
-}
 
 /* Build the decode table for the offset code.  */
-static ATTRIBUTES bool
+static NOINLINE ATTRIBUTES bool
 ADD_SUFFIX(build_offset_decode_table)(struct libdeflate_decompressor *d,
 				      unsigned num_litlen_syms,
 				      unsigned num_offset_syms)
@@ -981,9 +1082,7 @@ ADD_SUFFIX(build_offset_decode_table)(struct libdeflate_decompressor *d,
 					      offset_decode_results,
 					      OFFSET_TABLEBITS,
 					      DEFLATE_MAX_OFFSET_CODEWORD_LEN,
-					      d->sorted_syms,
-					      NULL,
-					      false);
+					      d->sorted_syms);
 }
 
 /*
