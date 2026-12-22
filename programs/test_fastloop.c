@@ -27,7 +27,7 @@
 
 /*
  * Unit tests for the DEFLATE decompressor's fastloop and related code: match
- * copying, litlen decode tables with compound (2-literal and literal+length)
+ * copying, SoA litlen decode tables with compound (2-literal and whole-match)
  * entries, the 32 KiB split between decompress_fastloop_checked() and
  * decompress_fastloop_unchecked(), and precode RLE decoding at the end of the
  * codeword lengths array.
@@ -49,6 +49,13 @@
  */
 #define FASTLOOP_IN_SLACK	64
 #define FASTLOOP_OUT_SLACK	8192
+
+/*
+ * Sweep the space after the final match up to the point where the fastloop
+ * can just decode it.  It needs more than FASTLOOP_MAX_BYTES_WRITTEN bytes
+ * remaining at the start of the match, not at the preceding literals.
+ */
+#define MATCH_SLACK(len)	(258 + 47 + 1 - (len))
 
 struct guarded_buffers {
 	u8 *cbuf_start;
@@ -196,6 +203,30 @@ put_dynamic_block_header(struct output_bitstream *os, bool is_final,
 	put_dynamic_block_header_n(os, is_final,
 				   litlen_lens, NUM_LITLEN_SYMS,
 				   offset_lens, NUM_OFFSET_SYMS);
+}
+
+/* Start with a stored block so the first match sees exactly n valid bytes. */
+static void
+emit_history(struct output_bitstream *os, u8 *expected_out, size_t *out_pos,
+	     unsigned n, unsigned seed)
+{
+	unsigned i;
+
+	ASSERT(*out_pos == 0 && n <= 65535);
+	ASSERT(put_bits(os, 0, 3)); /* Nonfinal uncompressed block */
+	ASSERT(flush_bits(os));
+	ASSERT((size_t)(os->end - os->next) >= n + 4);
+	*os->next++ = (u8)n;
+	*os->next++ = (u8)(n >> 8);
+	*os->next++ = (u8)~n;
+	*os->next++ = (u8)(~n >> 8);
+	for (i = 0; i < n; i++) {
+		u8 lit = (u8)(i * 53 + (i >> 8) * 17 + seed);
+
+		*os->next++ = lit;
+		expected_out[i] = lit;
+	}
+	*out_pos = n;
 }
 
 static void
@@ -385,8 +416,8 @@ verify_stream_libdeflate(struct libdeflate_decompressor *d,
  * Verify decompression of a valid DEFLATE stream against:
  *   1. zlib reference output
  *   2. Fresh uninitialized malloc() buffers (both exact sizes and with
- *      FASTLOOP_IN_SLACK / FASTLOOP_OUT_SLACK extra space so the entire block
- *      runs in the fastloop), exercising MSan/Valgrind uninitialized-memory
+ *      FASTLOOP_IN_SLACK / FASTLOOP_OUT_SLACK extra space to allow the fastloop
+ *      to run through EOB), exercising MSan/Valgrind uninitialized-memory
  *      tracking
  *   3. Guard-page-backed input and output buffers (both exact sizes and with
  *      slack) to catch any 1-byte overread or overwrite
@@ -405,7 +436,7 @@ verify_stream(struct libdeflate_decompressor *d,
 /*
  * Test match copying in the fastloop across short offsets (1..18),
  * vector/word boundary offsets, and boundary match lengths (3..258), starting
- * from minimal seed bytes in an uninitialized output buffer.  Also test
+ * from 129 seed bytes in an uninitialized output buffer.  Also test
  * matches whose length and offset codewords require subtable lookups.
  */
 static void
@@ -444,24 +475,11 @@ test_fastloop_match_copies(struct libdeflate_decompressor *d,
 		size_t out_pos = 0;
 
 		/*
-		 * Emit 'off' seed bytes via a non-final uncompressed block
-		 * (whose memcpy() writes no overrun bytes), so the first match
-		 * in the following Huffman block copies from the start of the
-		 * buffer without prior literal-overrun stores to out[off..].
+		 * Start the fastloop with exactly 129 bytes of history.  Use an
+		 * uncompressed block so no earlier store initializes any byte
+		 * past the start of the first match.
 		 */
-		ASSERT(put_bits(&os, 0, 1)); /* BFINAL = 0 */
-		ASSERT(put_bits(&os, 0, 2)); /* BTYPE = UNCOMPRESSED */
-		ASSERT(flush_bits(&os));
-		*os.next++ = (u8)off;
-		*os.next++ = (u8)(off >> 8);
-		*os.next++ = (u8)~off;
-		*os.next++ = (u8)(~off >> 8);
-		for (i = 0; i < off; i++) {
-			u8 lit = (u8)((i * 53 + oi * 17 + 0xA5) & 0xFF);
-
-			*os.next++ = lit;
-			expected_out[out_pos++] = lit;
-		}
+		emit_history(&os, expected_out, &out_pos, 129, (unsigned)oi);
 
 		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
 		for (li = 0; li < ARRAY_LEN(test_lengths); li++) {
@@ -469,7 +487,7 @@ test_fastloop_match_copies(struct libdeflate_decompressor *d,
 				   offset_lens, offset_cws,
 				   test_lengths[li], off,
 				   expected_out, &out_pos);
-			/* Interleave 1..3 literals to vary alignment/offsets */
+			/* Interleave 0..3 literals to vary alignment/offsets */
 			for (i = 0; i < (li % 4); i++) {
 				u8 lit = (u8)((li * 29 + i * 7 + 3) & 0xFF);
 
@@ -541,11 +559,7 @@ test_fastloop_match_copies(struct libdeflate_decompressor *d,
 				     expected_out, &out_pos);
 		}
 		while (out_pos < 32768) {
-			/*
-			 * Precede the subtable-offset match with 2 fast
-			 * literals (16 bits) so that the 64-bit offset-subtable
-			 * refill path in decompress_fastloop_body() runs.
-			 */
+			/* Alternate fast literals with a litlen subtable lookup. */
 			emit_literal(&os, litlen_lens, litlen_cws, 'A',
 				     expected_out, &out_pos);
 			emit_literal(&os, litlen_lens, litlen_cws, 'B',
@@ -603,10 +617,9 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	expected_out = xmalloc(GUARDED_BUF_SIZE);
 
 	/*
-	 * 1. Minimal max_codeword_len == 1 code (table_bits expands 1 -> 2),
-	 *    using odd literal 0x55 (bit 0 == 1, overlapping
-	 *    HUFFDEC_EXCEPTIONAL), with both even and odd literal counts so
-	 *    both double-literal and trailing single-literal paths run.
+	 * 1. Minimal max_codeword_len == 1 code (table_bits == 1, non-compound
+	 *    since eob_len < COMPOUND_LITLEN_MIN_EOB_LEN), using odd literal
+	 *    0x55 with both even and odd literal counts.
 	 */
 	for (i = 0; i < 2; i++) {
 		struct output_bitstream os = {
@@ -639,7 +652,7 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 2. Small max_codeword_len == 3 code (table_bits expands 3 -> 6) with
+	 * 2. Small max_codeword_len == 3 code (no compound entries) with
 	 *    0x00 (len 1), 0xFF (len 2, odd), 0x01 (len 3, odd), EOB (len 3),
 	 *    testing all 1st/2nd literal length combinations and boundary byte
 	 *    values.
@@ -735,8 +748,8 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	 *    lit 0 -> len 1, lit 1 -> len 2, lit 2 -> len 3,
 	 *    lit 3..255 + EOB + syms 257..258 -> len 11
 	 *    (1/2 + 1/4 + 1/8 + 256/2048 = 1).
-	 *    Also exercises exact 1 + 11 == 12 (LITLEN_TABLEBITS) pairs for
-	 *    both (lit, lit) and fused (lit, len).
+	 *    Also exercises exact 1 + 11 == 12 (LITLEN_TABLEBITS) 2-literal
+	 *    pairs.
 	 */
 	{
 		struct output_bitstream os = {
@@ -815,11 +828,12 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 		}
 		emit_eob(&os, litlen_lens, litlen_cws);
 
-		/* Block 2 (final): no literals, just EOB and len 4 (sym 258) */
+		/* Block 2 (final): no literals, eob_len == 10, only lengths */
 		memset(litlen_lens, 0, sizeof(litlen_lens));
 		memset(offset_lens, 0, sizeof(offset_lens));
-		litlen_lens[EOB_SYM] = 1;
-		litlen_lens[258] = 1;
+		for (i = 0; i < 10; i++)
+			litlen_lens[258 + i] = (u8)(i + 1);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[6] = 1;
 		offset_lens[7] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -865,9 +879,9 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 		memset(litlen_lens, 0, sizeof(litlen_lens));
 		memset(offset_lens, 0, sizeof(offset_lens));
 		litlen_lens[257] = 1;
-		litlen_lens['A'] = 2;
-		litlen_lens['B'] = 3;
-		litlen_lens[EOB_SYM] = 3;
+		for (i = 0; i < 9; i++)
+			litlen_lens['A' + i] = (u8)(2 + i);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 1;
 		offset_lens[2] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -894,13 +908,11 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 7. Reduced table_bits: literals at lengths {1, 5, 9}, fusable length
-	 *    symbol 257 at length 4, and non-fusable length symbols 281..285
-	 *    (> 280) at lengths 3, 6, 7, 8, 9.  The longest compound pair that
-	 *    fits in 12 bits is 1+9 == 5+5 == 9+1 == 10 bits, so table_bits is
-	 *    reduced to 10.  ('C' followed by 257 would need 9+4 == 13 bits, so
-	 *    it must be decoded as two separate symbols.)
-	 *    512 * sum = 256 + 128 + 64 + 32 + 16 + 8 + 4 + 2 + 1 + 1 = 512.
+	 * 7. Reduced table_bits with eob_len == 11 (max_table_bits == 12):
+	 *    literals at lengths {2, 5, 9}, max_codeword_len == 11, and no
+	 *    eligible whole-match offsets.  The longest 2-literal pair that
+	 *    fits in 12 bits is 2+9 == 11 bits, so table_bits shrinks from 12
+	 *    to 11 (while 5+9 == 14 stays single-symbol).
 	 */
 	{
 		struct output_bitstream os = {
@@ -911,16 +923,19 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 
 		memset(litlen_lens, 0, sizeof(litlen_lens));
 		memset(offset_lens, 0, sizeof(offset_lens));
-		litlen_lens['A'] = 1;
-		litlen_lens[EOB_SYM] = 2;
-		litlen_lens[281] = 3;
+		litlen_lens['A'] = 2;
+		litlen_lens[281] = 2;
+		litlen_lens[282] = 2;
+		litlen_lens[283] = 3;
 		litlen_lens[257] = 4;
 		litlen_lens['B'] = 5;
-		litlen_lens[282] = 6;
-		litlen_lens[283] = 7;
-		litlen_lens[284] = 8;
+		litlen_lens[284] = 6;
+		litlen_lens[285] = 7;
+		litlen_lens[280] = 8;
 		litlen_lens['C'] = 9;
-		litlen_lens[285] = 9;
+		litlen_lens[279] = 10;
+		litlen_lens[278] = 11;
+		litlen_lens[EOB_SYM] = 11;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -956,10 +971,10 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 8. Tightened table_bits with fused (lit, len) expansion: single
-	 *    literal 'A' at len 2 with short lengths up to len 6 (longest
-	 *    compound pair is 'A'+261 = 2+6 = 8, so table_bits == 8, NOT
-	 *    LITLEN_TABLEBITS == 12).
+	 * 8. Tightened table_bits with eob_len == 10 (max_table_bits == 11,
+	 *    max_codeword_len == 10): single literal 'A' at len 2 with short
+	 *    lengths and offset < 16 (longest compound pair is 'A'+'A' == 4,
+	 *    so table_bits shrinks from 11 to 10 == max_codeword_len).
 	 */
 	{
 		struct output_bitstream os = {
@@ -972,11 +987,9 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 		memset(offset_lens, 0, sizeof(offset_lens));
 		litlen_lens[257] = 1;
 		litlen_lens['A'] = 2;
-		litlen_lens[258] = 3;
-		litlen_lens[259] = 4;
-		litlen_lens[260] = 5;
-		litlen_lens[EOB_SYM] = 6;
-		litlen_lens[261] = 6;
+		for (i = 0; i < 8; i++)
+			litlen_lens[258 + i] = (u8)(3 + i);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -986,9 +999,9 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 
 		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
 		/*
-		 * Alternate 1 and 2 'A' literals before each match (since
-		 * gcd(2, 5) == 1, both fused ('A', 257..261) and ('A', 'A') +
-		 * plain 257..261 are exercised for all 5 match symbols).
+		 * Alternate 1 and 2 'A' literals before each match so both
+		 * single-literal and 2-literal entries precede all 5 match
+		 * symbols.
 		 */
 		for (i = 0; i < 1800; i++) {
 			emit_literal(&os, litlen_lens, litlen_cws, 'A',
@@ -1012,7 +1025,7 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	/*
 	 * 9. Switch within a single stream between a dynamic double-literal
 	 *    block, two consecutive static Huffman blocks (exercising
-	 *    static_codes_loaded), and another dynamic double-literal block.
+	 *    static_codes_state), and another dynamic double-literal block.
 	 */
 	{
 		struct output_bitstream os = {
@@ -1026,7 +1039,10 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 		memset(offset_lens, 0, sizeof(offset_lens));
 		litlen_lens['X'] = 1;
 		litlen_lens['Y'] = 2;
-		litlen_lens[EOB_SYM] = 2;
+		litlen_lens['Z'] = 3;
+		for (i = 0; i < 7; i++)
+			litlen_lens[279 + i] = (u8)(10 - i);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -1082,9 +1098,9 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 
 		memset(litlen_lens, 0, sizeof(litlen_lens));
 		memset(offset_lens, 0, sizeof(offset_lens));
-		litlen_lens['A'] = 1;
-		litlen_lens['B'] = 2;
-		litlen_lens[EOB_SYM] = 2;
+		for (i = 0; i < 10; i++)
+			litlen_lens['A' + i] = (u8)(i + 1);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -1104,11 +1120,10 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 11. Compound table with max_codeword_len == 11 (< LITLEN_TABLEBITS)
-	 *     where min_second_cw_len == 3 and literals exist at lengths 3, 4,
+	 * 11. Compound table with max_codeword_len == 11
+	 *     where min_lit_cw_len == 3 and literals exist at lengths 3, 4,
 	 *     10, and 11 (7*2^-3 + 2^-4 + 63*2^-10 + 2*2^-11 == 1), exercising
-	 *     the 'l1 + min_second_cw_len > table_bits' early break in
-	 *     build_decode_table() (10 + 3 == 13 > 12).
+	 *     the early break in longest_pair() (10 + 3 == 13 > 12).
 	 */
 	{
 		struct output_bitstream os = {
@@ -1121,12 +1136,12 @@ test_double_literal_tables(struct libdeflate_decompressor *d,
 		memset(offset_lens, 0, sizeof(offset_lens));
 		for (i = 0; i < 6; i++)
 			litlen_lens['A' + i] = 3;
-		litlen_lens[EOB_SYM] = 3;
+		litlen_lens[192] = 3;
 		litlen_lens['G'] = 4;
 		for (i = 128; i < 128 + 63; i++)
 			litlen_lens[i] = 10;
 		litlen_lens[191] = 11;
-		litlen_lens[192] = 11;
+		litlen_lens[EOB_SYM] = 11;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -1180,9 +1195,9 @@ test_double_literal_edge_conditions(struct libdeflate_decompressor *d,
 	 * Build a stream ending in consecutive short literals so the generic
 	 * loop decodes double-literal entries right up to out_end.
 	 */
-	litlen_lens['A'] = 1;
-	litlen_lens['B'] = 2;
-	litlen_lens[EOB_SYM] = 2;
+	for (i = 0; i < 10; i++)
+		litlen_lens['A' + i] = (u8)(i + 1);
+	litlen_lens[EOB_SYM] = 10;
 	offset_lens[0] = 1;
 	offset_lens[1] = 1;
 	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
@@ -1227,8 +1242,9 @@ test_double_literal_edge_conditions(struct libdeflate_decompressor *d,
 	 */
 	memset(&os, 0, sizeof(os));
 	memset(litlen_lens, 0, sizeof(litlen_lens));
-	litlen_lens[0] = 1;
-	litlen_lens[EOB_SYM] = 1;
+	for (i = 0; i < 10; i++)
+		litlen_lens[i] = (u8)(i + 1);
+	litlen_lens[EOB_SYM] = 10;
 	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
 	ASSERT(litlen_cws[0] == 0);
 
@@ -1262,7 +1278,9 @@ test_double_literal_edge_conditions(struct libdeflate_decompressor *d,
 		litlen_lens['B'] = 3;
 		litlen_lens[284] = 3; /* len base 227 + 5 extra bits (241) */
 		litlen_lens[285] = 3; /* len 258 */
-		litlen_lens[EOB_SYM] = 3;
+		for (i = 0; i < 7; i++)
+			litlen_lens['C' + i] = (u8)(4 + i);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 3;  /* off 1 */
 		offset_lens[1] = 3;  /* off 2 */
 		offset_lens[5] = 3;  /* off 7..8 */
@@ -1331,7 +1349,8 @@ test_double_literal_edge_conditions(struct libdeflate_decompressor *d,
 				cbuf = gb->cbuf_end - csize;
 				memcpy(cbuf, in_buf, csize);
 
-				for (extra = 0; extra <= 48; extra++) {
+				for (extra = 0; extra <= MATCH_SLACK(lens[li]);
+				     extra++) {
 					size_t avail = out_pos + extra;
 					size_t aout = 0;
 
@@ -1581,10 +1600,10 @@ test_precode_rle_overrun(struct libdeflate_decompressor *d,
 
 /*
  * Test adaptive 12-bit and 11-bit litlen tables and worst-case ENOUGH sizes:
- *  1. 6+6 == 12 double-literal boundary (table_bits expands 6 -> 12).
+ *  1. 6+6 == 12 double-literal boundary (table_bits expands 11 -> 12 on 64-bit).
  *  2. Empty codeword length level at len == 12 with subtables at len 13..15.
- *  3. Worst-case enough(288, 12, 15) == 4382 tree, using the very last
- *     entry of d->u.litlen_decode_table[] (LITLEN_ENOUGH == 4382).
+ *  3. Worst-case 12-bit subtable tree (286 subtable entries in
+ *     d->u.fast.subtables[]).
  *  4. Empty codeword length level at len == 13 (> table_bits == 12) with
  *     subtables at len 14..15.
  *  5. Below COMPOUND_LITLEN_MIN_OUT_BYTES (< 8192 bytes) with worst-case
@@ -1607,7 +1626,11 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 	in_buf = xmalloc(GUARDED_BUF_SIZE);
 	expected_out = xmalloc(GUARDED_BUF_SIZE);
 
-	/* 1. 63 literals + EOB all of len 6 (64 * 2^-6 = 1), 6+6 == 12. */
+	/*
+	 * 1. 63 literals of len 6 + 1 each at len 7..11 + EOB at len 11
+	 *    (63/64 + 1/128 + 1/256 + 1/512 + 1/1024 + 2/2048 == 1), so
+	 *    eob_len == 11 and 6+6 == 12 expands table_bits from 11 to 12.
+	 */
 	{
 		struct output_bitstream os = {
 			.next = in_buf,
@@ -1619,7 +1642,9 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 		memset(offset_lens, 0, sizeof(offset_lens));
 		for (i = 0; i < 63; i++)
 			litlen_lens[i] = 6;
-		litlen_lens[EOB_SYM] = 6;
+		for (i = 0; i < 5; i++)
+			litlen_lens[63 + i] = (u8)(7 + i);
+		litlen_lens[EOB_SYM] = 11;
 		offset_lens[0] = 1;
 		offset_lens[1] = 1;
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -1627,7 +1652,8 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 
 		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
 		for (i = 0; i < 8400; i++) {
-			u8 lit = (u8)((i * 19 + (i / 7)) % 63);
+			u8 lit = (i % 97 == 0) ? (u8)(63 + (i % 5)) :
+						 (u8)((i * 19 + (i / 7)) % 63);
 
 			emit_literal(&os, litlen_lens, litlen_cws, lit,
 				     expected_out, &out_pos);
@@ -1830,7 +1856,7 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 		/*
 		 * Litlen: [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 3, 221, 57, 2].
 		 * Place EOB (256) and length 258 (285) at len 15 so symbol 285
-		 * occupies the very last subtable slot (index 2341).
+		 * occupies the very last subtable slot (subtables[293]).
 		 */
 		for (i = 0; i < 5; i++)
 			litlen_lens[i] = (u8)(i + 1);
@@ -1899,25 +1925,12 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 }
 
 /*
- * Test fused (literal, length) decode table entries (HUFFDEC_LIT_LENGTH):
- *  1. All 24 fusable length symbols (257..280: lengths 3..130, 0..4 extra
- *     bits) preceded by even/odd/high-bit literals (0x00, 0x55, 0xFF, 'A',
- *     'B', 'C'), plus non-fusable symbols 281..285 (lengths 131..258).
- *  2. (lit, len)-only tree where 2 * min_lit_cw_len > 12 (no double literals).
- *  3. A fused (lit, len) entry at the start of the output followed by
- *     offset == 1 (copying the fused literal), and invalid offset == 2 in the
- *     same position.
- *  4. Generic-loop INSUFFICIENT_SPACE / SHORT_OUTPUT exact boundaries on fused
- *     (lit, sym 280 len 130) entry, and guard-page fastloop overrun check after
- *     2 double-literal lookups + fused (lit, sym 280 len 130).
- *  5. Fused (lit, len) entry after 14 uncompressed seed bytes with offset == 15
- *     (leaving src[15] uninitialized when COPY_MATCH loads 16 bytes from src).
- *  6. Double-literal compound tree where fusable short length symbols exist at
- *     len <= 11, yet no fused (lit, len) pair fits in LITLEN_TABLEBITS.
+ * Test double literals followed by split matches, including exact output
+ * sizes and invalid offsets.
  */
 static void
-test_litlen_fusion(struct libdeflate_decompressor *d,
-		   const struct guarded_buffers *gb)
+test_compound_and_match_boundaries(struct libdeflate_decompressor *d,
+				   const struct guarded_buffers *gb)
 {
 	u8 litlen_lens[NUM_LITLEN_SYMS];
 	u8 offset_lens[NUM_OFFSET_SYMS];
@@ -1931,11 +1944,11 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 	expected_out = xmalloc(GUARDED_BUF_SIZE);
 
 	/*
-	 * 1. All 24 fusable length syms 257..280 at len 6, plus non-fused
-	 *    281..285 at len 5.  Also tests 6+6 == 12 fused (lit, len) pairs
-	 *    ('C'/'D' + 257..280) and bit-30/high-bit literal 0xFF.
-	 *    Sum*64: 8('A':3) + 4*4(0,0xFF,0x55,'B':4) + 24*1(257..280:6) +
-	 *            7*2(EOB,281..285,'E':5) + 2*1('C','D':6) = 64.
+	 * 1. All length syms 257..280 at len 6, plus 281..285 at len 5, and
+	 *    eob_len == 10 so compound entries are enabled.
+	 *    Sum*1024: 128('A':3) + 4*64(0,0xFF,0x55,'B':4) +
+	 *              6*32('E',281..285:5) + 27*16('C','D','F',257..280:6) +
+	 *              8('G':7) + 4('H':8) + 2('I':9) + 2*1('J',EOB:10) = 1024.
 	 */
 	{
 		static const u8 lits[] = {
@@ -1958,7 +1971,12 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 		litlen_lens['E'] = 5;
 		litlen_lens['C'] = 6;
 		litlen_lens['D'] = 6;
-		litlen_lens[EOB_SYM] = 5;
+		litlen_lens['F'] = 6;
+		litlen_lens['G'] = 7;
+		litlen_lens['H'] = 8;
+		litlen_lens['I'] = 9;
+		litlen_lens['J'] = 10;
+		litlen_lens[EOB_SYM] = 10;
 		for (s = 257; s <= 280; s++)
 			litlen_lens[s] = 6;
 		for (s = 281; s <= 285; s++)
@@ -1975,11 +1993,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 
 		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
 
-		/*
-		 * Immediately emit a single literal + offset==1 match at
-		 * position 0 (exercises fused lit updating out_next before
-		 * offset check).
-		 */
+		/* Emit a single literal + offset==1 match at position 0. */
 		emit_literal(&os, litlen_lens, litlen_cws, 0xFF,
 			     expected_out, &out_pos);
 		emit_match(&os, litlen_lens, litlen_cws,
@@ -1993,7 +2007,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 				     expected_out, &out_pos);
 		}
 
-		/* Exercise every fusable length 3..130 (257..280) and extras */
+		/* Exercise every length 3..130 (257..280) and extra bits */
 		for (i = 3; i <= 130; i++) {
 			u8 lit = lits[i % ARRAY_LEN(lits)];
 			u32 off = (i % 4 == 0) ? 1 : (i % 4 == 1) ? 2 :
@@ -2005,7 +2019,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 				   offset_lens, offset_cws,
 				   (u32)i, off, expected_out, &out_pos);
 		}
-		/* Exercise non-fusable boundary lengths 131..258 (281..285) */
+		/* Exercise boundary lengths 131..258 (281..285) */
 		{
 			static const u32 big_lens[] = {
 				131, 132, 162, 163, 194, 195,
@@ -2030,8 +2044,8 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 			      expected_out, out_pos);
 
 		/*
-		 * Generic-loop trailing exact-space checks on a fused
-		 * (literal, len 130 / sym 280) entry ending the stream.
+		 * Generic-loop trailing exact-space checks on a literal +
+		 * length-130 (sym 280) match ending the stream.
 		 */
 		{
 			size_t csize, delta;
@@ -2051,7 +2065,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 					   offset_lens, offset_cws,
 					   130, 1, expected_out, &out_pos);
 			}
-			/* Final pair: fused (0x55, len=130) + EOB */
+			/* Final pair: literal 0x55 + len=130 match + EOB */
 			emit_literal(&os, litlen_lens, litlen_cws, 0x55,
 				     expected_out, &out_pos);
 			emit_match(&os, litlen_lens, litlen_cws,
@@ -2090,9 +2104,8 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 		}
 
 		/*
-		 * Invalid offset == 2 right after a fused ('A', len 3) entry
-		 * at the start of the output, in the fastloop with compound
-		 * entries.
+		 * Invalid offset == 2 right after 1 literal at the start of
+		 * the output, with compound entries enabled.
 		 */
 		{
 			size_t csize, aout = 0;
@@ -2104,7 +2117,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 			os.end = in_buf + GUARDED_BUF_SIZE;
 			put_dynamic_block_header(&os, true, litlen_lens,
 						 offset_lens);
-			/* 1 byte written by fused lit -> offset 2 is invalid */
+			/* Only 1 byte written -> offset 2 is invalid */
 			ASSERT(put_bits(&os, litlen_cws['A'],
 					litlen_lens['A']));
 			ASSERT(put_bits(&os, litlen_cws[257],
@@ -2121,7 +2134,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 			cbuf = gb->cbuf_end - csize;
 			memcpy(cbuf, in_buf, csize);
 
-			/* Fastloop (compound table enabled, >= 8192 bytes) */
+			/* Compound table enabled (>= 4096 bytes) */
 			dbuf = gb->dbuf_end - 16384;
 			res = libdeflate_deflate_decompress(
 					d, cbuf, csize, dbuf, 16384, &aout);
@@ -2156,8 +2169,8 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 		}
 
 		/*
-		 * Guard-page overrun sweep for 2 double-literal lookups
-		 * (4 lits) + fused ('A', sym 280 len 130) = 135 bytes.
+		 * Guard-page overrun sweep for 2 double-literal lookups +
+		 * 1 single literal + length-130 (sym 280) match.
 		 */
 		{
 			size_t csize, extra;
@@ -2202,7 +2215,7 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 					   out_pos);
 			cbuf = gb->cbuf_end - csize;
 			memcpy(cbuf, in_buf, csize);
-			for (extra = 0; extra <= 48; extra++) {
+			for (extra = 0; extra <= MATCH_SLACK(130); extra++) {
 				size_t avail = out_pos + extra;
 				size_t aout = 0;
 
@@ -2218,12 +2231,10 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 2. Fused (lit, len)-only tree (no double literals possible):
-	 *    257..262 at len 3 (6/8), EOB and 263 at len 4 (2/16),
-	 *    16 literals 'A'..'P' at len 7 (16/128 = 1/8).
-	 *    2 * min_lit_cw_len == 14 > 12, while
-	 *    min_lit_cw_len + min_lensym_cw_len == 7 + 3 == 10 <= 12
-	 *    (max pair 7 + 4 == 11, table_bits == 11).
+	 * 2. Compound-eligible tree (eob_len == 10) where no 2-literal pair
+	 *    fits (2 * min_lit_cw_len == 14 > 12) and no whole-match offset
+	 *    exists (all offsets < 16), exercising the fallback path in
+	 *    build_litlen_decode_table().
 	 */
 	{
 		struct output_bitstream os = {
@@ -2236,10 +2247,15 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 		memset(offset_lens, 0, sizeof(offset_lens));
 		for (i = 257; i <= 262; i++)
 			litlen_lens[i] = 3;
-		litlen_lens[EOB_SYM] = 4;
 		litlen_lens[263] = 4;
-		for (i = 0; i < 16; i++)
+		litlen_lens[264] = 5;
+		litlen_lens[265] = 6;
+		for (i = 0; i < 17; i++)
 			litlen_lens['A' + i] = 7;
+		litlen_lens['R'] = 8;
+		litlen_lens['S'] = 9;
+		litlen_lens['T'] = 10;
+		litlen_lens[EOB_SYM] = 10;
 
 		offset_lens[0] = 2; /* off 1 */
 		offset_lens[1] = 2; /* off 2 */
@@ -2273,11 +2289,9 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 3. Fused (lit, len) entry after 14 uncompressed seed bytes followed
-	 *    immediately by an offset == 15 match: the fused literal writes
-	 *    out[14] and advances out_next to out + 15 while out[15] (src[15])
-	 *    is still completely uninitialized when COPY_MATCH loads 16 bytes
-	 *    from src.
+	 * 3. After 128 seed bytes the generic loop emits one literal.  The
+	 *    first fastloop match then has offset 15, so a 16-byte load
+	 *    includes one uninitialized byte that the shuffle must discard.
 	 */
 	{
 		struct output_bitstream os = {
@@ -2286,26 +2300,16 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 		};
 		size_t out_pos = 0;
 
-		ASSERT(put_bits(&os, 0, 1)); /* BFINAL = 0 */
-		ASSERT(put_bits(&os, 0, 2)); /* BTYPE = UNCOMPRESSED */
-		ASSERT(flush_bits(&os));
-		*os.next++ = 14;
-		*os.next++ = 0;
-		*os.next++ = (u8)~14U;
-		*os.next++ = 0xFF;
-		for (i = 0; i < 14; i++) {
-			u8 lit = (u8)(0x30 + i);
-
-			*os.next++ = lit;
-			expected_out[out_pos++] = lit;
-		}
+		emit_history(&os, expected_out, &out_pos, 128, 0x30);
 
 		memset(litlen_lens, 0, sizeof(litlen_lens));
 		memset(offset_lens, 0, sizeof(offset_lens));
 		litlen_lens['A'] = 1;
 		litlen_lens[0xFF] = 2;
-		litlen_lens[269] = 3; /* len 19..22 (fusable) */
-		litlen_lens[EOB_SYM] = 3;
+		litlen_lens[269] = 3; /* len 19..22 */
+		for (i = 0; i < 7; i++)
+			litlen_lens['B' + i] = (u8)(4 + i);
+		litlen_lens[EOB_SYM] = 10;
 		offset_lens[0] = 1;
 		offset_lens[7] = 1; /* off 13..16 */
 		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
@@ -2330,18 +2334,11 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 4. Double-literal compound tree where fusable short length symbols
-	 *    exist at len <= 11 (lensym_cw_len_mask != 0), yet no fused
-	 *    (lit, len) pair fits in LITLEN_TABLEBITS (12):
-	 *    15 literals 'A'..'O' at len 4 (15/16 = 480/512),
-	 *    285 at len 6 (8/512), 281..284 at len 7 (16/512),
-	 *    EOB + 257..262 at len 9 (7/512 = 28/2048),
-	 *    263 at len 10 (1/1024), 264 at len 11 (1/2048),
-	 *    and 265..266 at len 12 (2/4096).
-	 *    Here min_lit_cw_len == 4 and min_lensym_cw_len == 9, so 2*4 == 8
-	 *    <= 12 while 4 + 9 == 13 > 12 (tested both with max_codeword_len
-	 *    == 12 and with max_codeword_len == 9 where table_bits shrinks to
-	 *    9).
+	 * 4. Double-literal entries without whole matches:
+	 *    length symbols have 9..12 bits and all offsets are below 16.
+	 *    Tested both with eob_len == 10 (max_codeword_len == 10, shrinking
+	 *    table_bits 11 -> 10) and with eob_len == 11 (max_codeword_len ==
+	 *    12, table_bits == 12).
 	 */
 	{
 		int mode;
@@ -2360,16 +2357,21 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
 			litlen_lens[285] = 6;
 			for (i = 281; i <= 284; i++)
 				litlen_lens[i] = 7;
-			litlen_lens[EOB_SYM] = 9;
 			for (i = 257; i <= 262; i++)
 				litlen_lens[i] = 9;
 			if (mode == 0) {
-				litlen_lens[263] = 9;
+				litlen_lens[263] = 10;
+				litlen_lens[264] = 10;
+				litlen_lens[265] = 10;
+				litlen_lens[EOB_SYM] = 10;
 			} else {
 				litlen_lens[263] = 10;
-				litlen_lens[264] = 11;
-				litlen_lens[265] = 12;
-				litlen_lens[266] = 12;
+				litlen_lens[264] = 10;
+				litlen_lens[265] = 11;
+				litlen_lens[266] = 11;
+				litlen_lens[EOB_SYM] = 11;
+				litlen_lens[267] = 12;
+				litlen_lens[268] = 12;
 			}
 			offset_lens[0] = 1;
 			offset_lens[1] = 1;
@@ -2415,10 +2417,10 @@ test_litlen_fusion(struct libdeflate_decompressor *d,
  * Test the 32 KiB split between decompress_fastloop_checked() and
  * decompress_fastloop_unchecked():
  *  1. Valid streams crossing DEFLATE_MAX_MATCH_OFFSET (32768) both inside a
- *     block and across block boundaries, with offsets 1..32768.
- *  2. Exact boundary error checks right before 32768 (offset 32768 at out_pos
- *     == 32767 MUST fail; offset 32768 after fused lit+len advancing 32766 ->
- *     32767 MUST fail; offset 32768 after fused lit+len advancing 32767 ->
+ *     block and across block boundaries, with offsets 1..32768 and both
+ *     whole-match and split-match entries.
+ *  2. Exact boundary error checks right before 32768 (whole-match offset 32768
+ *     at out_pos == 32767 MUST fail; whole-match offset 32768 at out_pos ==
  *     32768 MUST succeed).
  *  3. Unused offset symbols 30 and 31 (HDIST=31) emitting max offset 32768 in
  *     unchecked fastloop without out-of-bounds memory access.
@@ -2438,7 +2440,12 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 	in_buf = xmalloc(GUARDED_BUF_SIZE);
 	expected_out = xmalloc(GUARDED_BUF_SIZE);
 
-	/* Skewed tree: 'A':2, 'B':3, 'C'..'G'+EOB+257+258+280+285:4 (sum=1) */
+	/*
+	 * Skewed tree with eob_len == 10 so compound entries (2-literal and
+	 * whole-match: 4-bit length + 5-bit offset == 9 <= 11) are enabled:
+	 *   'A': 2, 'B': 3, 'C'..'G' + 257, 258, 280, 285: 4,
+	 *   'H'..'M': 5..10, EOB: 10 (sum == 1).
+	 */
 	memset(litlen_lens, 0, sizeof(litlen_lens));
 	litlen_lens['A'] = 2;
 	litlen_lens['B'] = 3;
@@ -2447,11 +2454,13 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 	litlen_lens['E'] = 4;
 	litlen_lens['F'] = 4;
 	litlen_lens['G'] = 4;
-	litlen_lens[EOB_SYM] = 4;
 	litlen_lens[257] = 4; /* len 3 */
 	litlen_lens[258] = 4; /* len 4 */
-	litlen_lens[280] = 4; /* len 115..130 (fusable) */
-	litlen_lens[285] = 4; /* len 258 (non-fusable) */
+	litlen_lens[280] = 4; /* len 115..130 (split match) */
+	litlen_lens[285] = 4; /* len 258 (split match) */
+	for (i = 0; i < 6; i++)
+		litlen_lens['H' + i] = (u8)(5 + i);
+	litlen_lens[EOB_SYM] = 10;
 	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
 
 	/* Standard 30 offset symbols: 2*2^-4 + 28*2^-5 = 1 */
@@ -2461,7 +2470,7 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 		offset_lens[i] = 5;
 	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS, offset_cws);
 
-	/* 1. Multiple blocks crossing 32768, using offset 32768 and fusion */
+	/* 1. Multiple blocks crossing 32768, using offset 32768 and whole matches */
 	{
 		struct output_bitstream os = {
 			.next = in_buf,
@@ -2491,10 +2500,9 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 		emit_eob(&os, litlen_lens, litlen_cws);
 
 		/*
-		 * Block 2: starts at 32761 (in checked fastloop). Emit 6
-		 * literals (3 double-literal lookups) to reach 32767 cleanly at
-		 * a lookup boundary, then a fused ('A', len 3) whose literal
-		 * moves out_next to 32768 so offset 32768 is valid.
+		 * Block 2: starts at 32761 (in checked fastloop). Emit 7
+		 * literals (3 double-literal lookups + 1 single literal 'A')
+		 * to reach 32768, then a whole-match len 3 with offset 32768.
 		 */
 		put_dynamic_block_header(&os, false, litlen_lens, offset_lens);
 		for (i = 0; i < 6; i++) {
@@ -2542,10 +2550,13 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 	}
 
 	/*
-	 * 2. Invalid offset 32768 right BEFORE byte 32768:
-	 *    mode 0: plain match at out_pos == 32767 (offset 32768 > 32767)
-	 *    mode 1: fused ('A', len 3) at out_pos == 32766 -> literal writes
-	 *            byte 32766 (out_pos becomes 32767), offset 32768 > 32767.
+	 * 2. Invalid whole-match offset 32768 right BEFORE byte 32768:
+	 *    mode 0: 121 double-literal pairs ending at out_pos == 32767
+	 *            followed by the invalid whole match (exercising the 2nd
+	 *            unrolled WHOLE_STEP)
+	 *    mode 1: 121 double-literal pairs plus single literal 'A'
+	 *            advancing 32766 -> 32767 (122 whole steps), putting the
+	 *            invalid whole match in the 1st WHOLE_STEP.
 	 */
 	{
 		int mode;
@@ -2564,8 +2575,7 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 			put_dynamic_block_header(&os, true, litlen_lens,
 						 offset_lens);
 			/*
-			 * Use 17 seed literals in mode 0 (285 is non-fusable,
-			 * so the 17th 'B' stays separate) so that both modes
+			 * Use 17 seed literals in mode 0 so that both modes
 			 * emit an even count (242) of trailing 'B's and reach
 			 * 'target' cleanly on a lookup boundary.
 			 */
@@ -2651,10 +2661,7 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 			ASSERT(out_pos == 32768);
 			/*
 			 * Emit offset symbol 30 or 31 with max extra (8191)
-			 * twice: the first runs at out_pos == 32768 (still in
-			 * decompress_fastloop_checked(), which then exits at
-			 * out_pos == 33026), and the second runs inside
-			 * decompress_fastloop_unchecked().
+			 * twice in the unchecked fastloop.
 			 */
 			for (k = 0; k < 2; k++) {
 				ASSERT(put_bits(&os, litlen_cws[285],
@@ -2742,7 +2749,7 @@ tmain(int argc, tchar *argv[])
 	test_double_literal_edge_conditions(d, &gb);
 	test_precode_rle_overrun(d, &gb);
 	test_12bit_and_enough_tables(d, &gb);
-	test_litlen_fusion(d, &gb);
+	test_compound_and_match_boundaries(d, &gb);
 	test_32k_fastloop_split(d, &gb);
 
 	libdeflate_free_decompressor(d);
