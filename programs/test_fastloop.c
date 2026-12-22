@@ -45,7 +45,7 @@
  * Extra input and output space for the "slack" decompression runs, so that
  * neither 'in_fastloop_end' nor 'out_fastloop_end' stops the fastloop before
  * EOB, and so that compound litlen entries (>= COMPOUND_LITLEN_MIN_OUT_BYTES ==
- * 8192) can be used in these runs regardless of the uncompressed size.
+ * 4096) can be used in these runs regardless of the uncompressed size.
  */
 #define FASTLOOP_IN_SLACK	64
 #define FASTLOOP_OUT_SLACK	8192
@@ -1309,8 +1309,8 @@ test_double_literal_edge_conditions(struct libdeflate_decompressor *d,
 						     (i & 1) ? 'B' : 'A',
 						     expected_out, &out_pos);
 				}
-				/* Cross COMPOUND_LITLEN_MIN_OUT_BYTES (8192 B) */
-				for (i = 0; i < 36; i++) {
+				/* Cross COMPOUND_LITLEN_MIN_OUT_BYTES (4096 B) */
+				for (i = 0; i < 18; i++) {
 					size_t k;
 
 					for (k = 0; k < 4; k++) {
@@ -1606,7 +1606,7 @@ test_precode_rle_overrun(struct libdeflate_decompressor *d,
  *     d->u.fast.subtables[]).
  *  4. Empty codeword length level at len == 13 (> table_bits == 12) with
  *     subtables at len 14..15.
- *  5. Below COMPOUND_LITLEN_MIN_OUT_BYTES (< 8192 bytes) with worst-case
+ *  5. Below COMPOUND_LITLEN_MIN_OUT_BYTES (< 4096 bytes) with worst-case
  *     enough(288, 11, 15) == 2342 litlen tree and worst-case
  *     enough(32, 8, 15) == 402 offset tree, exercising allow_compound == false
  *     with 11-bit subtables as well as OFFSET_ENOUGH == 402.
@@ -1765,8 +1765,8 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 		emit_match(&os, litlen_lens, litlen_cws,
 			   offset_lens, offset_cws,
 			   258, 2, expected_out, &out_pos);
-		/* Exceed COMPOUND_LITLEN_MIN_OUT_BYTES (8192) */
-		for (i = 0; i < 8200; i++) {
+		/* Exceed COMPOUND_LITLEN_MIN_OUT_BYTES (4096) */
+		for (i = 0; i < 4200; i++) {
 			u8 lit = (i % 17 == 0) ? (u8)(6 + (i % 250)) :
 						 (u8)(i % 6);
 
@@ -1842,7 +1842,7 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 	 * 5. Worst-case enough(288, 11, 15) == 2342 (2048 main + 294 subtable)
 	 *    litlen tree paired with worst-case enough(32, 8, 15) == 402
 	 *    (256 main + 146 subtable) offset tree, with output size <
-	 *    COMPOUND_LITLEN_MIN_OUT_BYTES (8192) so the exact-size runs
+	 *    COMPOUND_LITLEN_MIN_OUT_BYTES (4096) so the exact-size runs
 	 *    exercise allow_compound == false with 11-bit subtables while the
 	 *    slack runs exercise allow_compound == true.
 	 */
@@ -1911,7 +1911,7 @@ test_12bit_and_enough_tables(struct libdeflate_decompressor *d,
 		emit_match(&os, litlen_lens, litlen_cws,
 			   offset_lens, offset_cws,
 			   258, 4, expected_out, &out_pos);
-		ASSERT(out_pos < 8192);
+		ASSERT(out_pos < 4096);
 		emit_eob(&os, litlen_lens, litlen_cws);
 		ASSERT(flush_bits(&os));
 
@@ -2036,7 +2036,7 @@ test_compound_and_match_boundaries(struct libdeflate_decompressor *d,
 					   expected_out, &out_pos);
 			}
 		}
-		ASSERT(out_pos >= 8192);
+		ASSERT(out_pos >= 4096);
 		emit_eob(&os, litlen_lens, litlen_cws);
 		ASSERT(flush_bits(&os));
 
@@ -2060,7 +2060,7 @@ test_compound_and_match_boundaries(struct libdeflate_decompressor *d,
 						 offset_lens);
 			emit_literal(&os, litlen_lens, litlen_cws, 'A',
 				     expected_out, &out_pos);
-			while (out_pos < 8500) {
+			while (out_pos < 4500) {
 				emit_match(&os, litlen_lens, litlen_cws,
 					   offset_lens, offset_cws,
 					   130, 1, expected_out, &out_pos);
@@ -2323,7 +2323,7 @@ test_compound_and_match_boundaries(struct libdeflate_decompressor *d,
 		emit_match(&os, litlen_lens, litlen_cws,
 			   offset_lens, offset_cws,
 			   19, 15, expected_out, &out_pos);
-		for (i = 0; i < 8300; i++) {
+		for (i = 0; i < 4200; i++) {
 			emit_literal(&os, litlen_lens, litlen_cws, 'A',
 				     expected_out, &out_pos);
 		}
@@ -2837,7 +2837,7 @@ test_whole_match_history(struct libdeflate_decompressor *d,
 			   offset_lens, offset_cws,
 			   15, 128, expected_out, &out_pos);
 		/* Pad past COMPOUND_LITLEN_MIN_OUT_BYTES so compound is enabled */
-		for (i = 0; i < 8500; i++) {
+		for (i = 0; i < 4500; i++) {
 			emit_literal(&os, litlen_lens, litlen_cws,
 				     (u8)('A' + (i % 3)),
 				     expected_out, &out_pos);
@@ -2846,6 +2846,49 @@ test_whole_match_history(struct libdeflate_decompressor *d,
 		ASSERT(flush_bits(&os));
 		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
 			      expected_out, out_pos);
+	}
+
+	/*
+	 * Sweep the output capacity across the 4 KiB compound table cutoff.
+	 * Repeat with a one-byte stored block so that a 4 KiB buffer has
+	 * only 4095 bytes left when the dynamic block starts.
+	 */
+	for (i = 0; i <= 1; i++) {
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t n = 0, csize, avail, j;
+		u8 *cbuf;
+
+		if (i != 0)
+			emit_history(&os, expected_out, &n, 1, 0);
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (j = 0; j < 129; j++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + (j % 3)), expected_out, &n);
+		}
+		emit_match(&os, litlen_lens, litlen_cws, offset_lens,
+			   offset_cws, 16, 129, expected_out, &n);
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		csize = (size_t)(os.next - in_buf);
+		verify_stream_zlib(in_buf, csize, expected_out, n);
+
+		cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+		memcpy(cbuf, in_buf, csize);
+		memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+		for (avail = 4095; avail <= 4097; avail++) {
+			u8 *out = gb->dbuf_end - avail;
+			size_t actual_in, actual_out;
+
+			ASSERT(libdeflate_deflate_decompress_ex(
+					d, cbuf, csize + FASTLOOP_IN_SLACK,
+					out, avail, &actual_in, &actual_out) ==
+			       LIBDEFLATE_SUCCESS);
+			ASSERT(actual_in == csize && actual_out == n);
+			ASSERT(memcmp(out, expected_out, n) == 0);
+		}
 	}
 
 	/*
@@ -2941,7 +2984,7 @@ test_whole_match_history(struct libdeflate_decompressor *d,
 			     expected_out, &out_pos);
 		emit_literal(&os, litlen_lens, litlen_cws, 0xFF,
 			     expected_out, &out_pos);
-		for (i = 0; i < 2800; i++) {
+		for (i = 0; i < 1500; i++) {
 			emit_match(&os, litlen_lens, litlen_cws,
 				   offset_lens, offset_cws,
 				   3, 2, expected_out, &out_pos);
@@ -2999,7 +3042,7 @@ test_static_table_cache(const struct guarded_buffers *gb)
 				    static_offset_cws);
 
 	/*
-	 * Build a small static stream (< 8192 bytes) large enough for the
+	 * Build a small static stream (< 4096 bytes) large enough for the
 	 * regular fastloop to run when reusing a cached compound table.
 	 */
 	{
@@ -3527,7 +3570,7 @@ test_matches_without_literals(struct libdeflate_decompressor *d,
 				    offset_cws);
 
 	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
-	for (i = 0; i < 1000; i++) {
+	for (i = 0; i < 600; i++) {
 		emit_match(&os, litlen_lens, litlen_cws,
 			   offset_lens, offset_cws,
 			   (u32)(3 + (i % 12)),
@@ -3585,7 +3628,7 @@ test_incomplete_offsets(struct libdeflate_decompressor *d,
 
 		put_dynamic_block_header(&os, true, litlen_lens,
 					 offset_lens);
-		for (i = 0; i < 9000; i++) {
+		for (i = 0; i < 5000; i++) {
 			emit_literal(&os, litlen_lens, litlen_cws,
 				     (u8)('A' + (i % 9)),
 				     expected_out, &out_pos);
@@ -3646,7 +3689,7 @@ test_whole_match_tail(struct libdeflate_decompressor *d,
 				    offset_cws);
 
 	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
-	for (i = 0; i < 9000; i++) {
+	for (i = 0; i < 5000; i++) {
 		emit_literal(&os, litlen_lens, litlen_cws,
 			     (i & 1) ? 'B' : 'A',
 			     expected_out, &out_pos);

@@ -375,7 +375,7 @@ do {									\
  * size of the block, since the latter isn't known in advance.  This threshold
  * is a performance heuristic only, not a correctness invariant.
  */
-#define COMPOUND_LITLEN_MIN_OUT_BYTES	8192
+#define COMPOUND_LITLEN_MIN_OUT_BYTES	4096
 
 /*
  * Heuristics for small dynamic Huffman blocks inside a larger output buffer.
