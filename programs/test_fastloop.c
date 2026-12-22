@@ -51,8 +51,8 @@
 #define FASTLOOP_OUT_SLACK	8192
 
 /*
- * Sweep the space after the final match up to the point where the fastloop
- * can just decode it.  It needs more than FASTLOOP_MAX_BYTES_WRITTEN bytes
+ * Sweep the space after the final match up to the point where the regular
+ * fastloop can decode it.  It needs more than FASTLOOP_MAX_BYTES_WRITTEN bytes
  * remaining at the start of the match, not at the preceding literals.
  */
 #define MATCH_SLACK(len)	(258 + 47 + 1 - (len))
@@ -2422,8 +2422,9 @@ test_compound_and_match_boundaries(struct libdeflate_decompressor *d,
  *  2. Exact boundary error checks right before 32768 (whole-match offset 32768
  *     at out_pos == 32767 MUST fail; whole-match offset 32768 at out_pos ==
  *     32768 MUST succeed).
- *  3. Unused offset symbols 30 and 31 (HDIST=31) emitting max offset 32768 in
- *     unchecked fastloop without out-of-bounds memory access.
+ *  3. Unused offset symbols 30 and 31 (HDIST=31) emitting max offset 32768 as
+ *     both whole-match and split-match entries in checked and unchecked
+ *     fastloops without out-of-bounds memory access.
  */
 static void
 test_32k_fastloop_split(struct libdeflate_decompressor *d,
@@ -2661,8 +2662,22 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 			ASSERT(out_pos == 32768);
 			/*
 			 * Emit offset symbol 30 or 31 with max extra (8191)
-			 * twice in the unchecked fastloop.
+			 * both as whole matches (sym 257, len 3) and as split
+			 * matches (sym 285, len 258), starting at out_pos ==
+			 * 32768 so both checked and unchecked fastloops run.
 			 */
+			for (k = 0; k < 4; k++) {
+				ASSERT(put_bits(&os, litlen_cws[257],
+						litlen_lens[257]));
+				ASSERT(put_bits(&os, offset_cws[sym],
+						offset_lens[sym]));
+				ASSERT(put_bits(&os, 8191, 13));
+				for (i = 0; i < 3; i++) {
+					expected_out[out_pos] =
+						expected_out[out_pos - 32768];
+					out_pos++;
+				}
+			}
 			for (k = 0; k < 2; k++) {
 				ASSERT(put_bits(&os, litlen_cws[285],
 						litlen_lens[285]));
@@ -2729,6 +2744,1645 @@ test_32k_fastloop_split(struct libdeflate_decompressor *d,
 	free(expected_out);
 }
 
+/* Test cache transitions without the extra slack added by verify_stream(). */
+static void
+verify_cached_stream(struct libdeflate_decompressor *d,
+		     const struct guarded_buffers *gb,
+		     const u8 *in, size_t in_size,
+		     const u8 *expected, size_t out_size)
+{
+	u8 *cbuf = gb->cbuf_end - in_size;
+	u8 *dbuf = gb->dbuf_end - out_size;
+	size_t actual_out;
+
+	memcpy(cbuf, in, in_size);
+	ASSERT(libdeflate_deflate_decompress(d, cbuf, in_size, dbuf, out_size,
+					     &actual_out) == LIBDEFLATE_SUCCESS);
+	ASSERT(actual_out == out_size);
+	if (out_size != 0)
+		ASSERT(memcmp(dbuf, expected, out_size) == 0);
+}
+
+/* Check valid and invalid offsets at fastloop entry and after unrolling. */
+static void
+test_whole_match_history(struct libdeflate_decompressor *d,
+			 const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+
+	/*
+	 * Use a 10-bit EOB to enable compound entries.  The short length
+	 * codewords allow whole matches at the history boundary.
+	 */
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens['A'] = 2;
+	litlen_lens['B'] = 3;
+	litlen_lens['C'] = 3;
+	litlen_lens[257] = 3; /* len 3 */
+	litlen_lens[258] = 4; /* len 4 */
+	litlen_lens[267] = 4; /* len 15..16 */
+	for (i = 0; i < 7; i++)
+		litlen_lens['D' + i] = 5;
+	litlen_lens[285] = 6;
+	litlen_lens['K'] = 7;
+	litlen_lens['L'] = 8;
+	litlen_lens['M'] = 9;
+	litlen_lens['N'] = 10;
+	litlen_lens[EOB_SYM] = 10;
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
+
+	/*
+	 * Offset tree with 4 short symbols of length 2:
+	 *   sym 0  (off 1)
+	 *   sym 13 (off 97..128)
+	 *   sym 14 (off 129..192)
+	 *   sym 15 (off 193..256)
+	 * Combined with len 3 (3 bits) or len 15..16 (4+1=5 bits), whole match
+	 * prefix is 5..7 bits <= 11 bits.
+	 */
+	memset(offset_lens, 0, sizeof(offset_lens));
+	offset_lens[0] = 2;
+	offset_lens[13] = 2;
+	offset_lens[14] = 2;
+	offset_lens[15] = 2;
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS, offset_cws);
+
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		/* The last literal cannot pair with the following match. */
+		for (i = 0; i < 129; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + (i % 14)),
+				     expected_out, &out_pos);
+		}
+		ASSERT(out_pos == 129);
+		/* First fastloop step at out_pos == 129: offset == 129 */
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   16, 129, expected_out, &out_pos);
+		/* Next whole match: offset == 128 */
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   15, 128, expected_out, &out_pos);
+		/* Pad past COMPOUND_LITLEN_MIN_OUT_BYTES so compound is enabled */
+		for (i = 0; i < 8500; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + (i % 3)),
+				     expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	/*
+	 * Invalid whole-match offsets at offset == out_next - out + 1:
+	 *    - out_pos == 129, offset == 130 (1st WHOLE_STEP)
+	 *    - out_pos == 200, offset == 201 (2nd step when unrolled)
+	 *    In the latter case, 65 literal pairs run in the generic loop
+	 *    and 35 more in the fastloop, leaving an odd number of steps.
+	 */
+	{
+		const size_t targets[2] = { 129, 200 };
+		size_t t;
+
+		for (t = 0; t < 2; t++) {
+			struct output_bitstream os = {
+				.next = in_buf,
+				.end = in_buf + GUARDED_BUF_SIZE,
+			};
+			size_t out_pos = 0;
+			size_t target = targets[t];
+			u32 bad_off = (u32)(target + 1);
+			size_t csize, aout = 0;
+			u8 *cbuf, *dbuf;
+
+			put_dynamic_block_header(&os, true, litlen_lens,
+						 offset_lens);
+			for (i = 0; i < target; i++) {
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)('A' + (i % 3)),
+					     expected_out, &out_pos);
+			}
+			ASSERT(out_pos == target);
+			/* Emit whole-match length 3 with invalid offset */
+			ASSERT(put_bits(&os, litlen_cws[257],
+					litlen_lens[257]));
+			if (bad_off == 130) {
+				ASSERT(put_bits(&os, offset_cws[14],
+						offset_lens[14]));
+				ASSERT(put_bits(&os, 130 - 129, 6));
+			} else {
+				ASSERT(put_bits(&os, offset_cws[15],
+						offset_lens[15]));
+				ASSERT(put_bits(&os, 201 - 193, 6));
+			}
+			for (i = 0; i < 4500; i++) {
+				ASSERT(put_bits(&os, litlen_cws['A'],
+						litlen_lens['A']));
+			}
+			emit_eob(&os, litlen_lens, litlen_cws);
+			ASSERT(flush_bits(&os));
+			csize = (size_t)(os.next - in_buf);
+			cbuf = gb->cbuf_end - csize;
+			memcpy(cbuf, in_buf, csize);
+			dbuf = gb->dbuf_end - 8192;
+			ASSERT(libdeflate_deflate_decompress(
+					d, cbuf, csize, dbuf, 8192,
+					&aout) == LIBDEFLATE_BAD_DATA);
+		}
+	}
+
+	/*
+	 * Pin the LITERAL_DUMMY_OFFSET + 1 (129-byte) fastloop entry threshold:
+	 * start with 128 seed bytes followed by two odd literals (0xFF) and a
+	 * long run of all-1s match codewords (sym 257 = 10 ones, off 2 = 1 one)
+	 * so the top bit of bitbuf is 1 at both out_pos == 128 and 129, making
+	 * the literal dummy offset 129.
+	 */
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		for (i = 0; i < 8; i++)
+			litlen_lens[i] = (u8)(i + 1);
+		litlen_lens[0xFF] = 9;
+		litlen_lens[EOB_SYM] = 10;
+		litlen_lens[257] = 10; /* codeword: 10 one bits */
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		offset_lens[1] = 1;    /* codeword: 1 one bit */
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+		ASSERT(litlen_cws[257] == 0x3FF && offset_cws[1] == 1);
+
+		emit_history(&os, expected_out, &out_pos, 128, 0x55);
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		emit_literal(&os, litlen_lens, litlen_cws, 0xFF,
+			     expected_out, &out_pos);
+		emit_literal(&os, litlen_lens, litlen_cws, 0xFF,
+			     expected_out, &out_pos);
+		for (i = 0; i < 2800; i++) {
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   3, 2, expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Reuse, upgrade, downgrade, and invalidate cached static tables. */
+static void
+test_static_table_cache(const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	static const u8 empty_static[2] = { 0x03, 0x00 };
+	static const u8 empty_uncomp[5] = { 0x01, 0x00, 0x00, 0xFF, 0xFF };
+	static const u8 bad_dyn[4] = { 0x05, 0xFF, 0xFF, 0xFF };
+	struct libdeflate_decompressor *d;
+	u8 static_litlen_lens[288];
+	u8 static_offset_lens[32];
+	u16 static_litlen_cws[288];
+	u16 static_offset_cws[32];
+	u8 small_in[1024];
+	u8 small_exp[1024];
+	size_t small_csize, small_out_pos = 0;
+	size_t aout = 0;
+	u8 *cbuf, *dbuf;
+
+	d = libdeflate_alloc_decompressor();
+	ASSERT(d != NULL);
+
+	for (i = 0; i < 144; i++)
+		static_litlen_lens[i] = 8;
+	for (; i < 256; i++)
+		static_litlen_lens[i] = 9;
+	for (; i < 280; i++)
+		static_litlen_lens[i] = 7;
+	for (; i < 288; i++)
+		static_litlen_lens[i] = 8;
+	for (i = 0; i < 32; i++)
+		static_offset_lens[i] = 5;
+	compute_canonical_codewords(static_litlen_lens, 288,
+				    static_litlen_cws);
+	compute_canonical_codewords(static_offset_lens, 32,
+				    static_offset_cws);
+
+	/*
+	 * Build a small static stream (< 8192 bytes) large enough for the
+	 * regular fastloop to run when reusing a cached compound table.
+	 */
+	{
+		struct output_bitstream os = {
+			.next = small_in,
+			.end = small_in + sizeof(small_in),
+		};
+
+		ASSERT(put_bits(&os, 1, 1)); /* BFINAL = 1 */
+		ASSERT(put_bits(&os, 1, 2)); /* BTYPE = STATIC */
+		for (i = 0; i < 140; i++) {
+			emit_literal(&os, static_litlen_lens,
+				     static_litlen_cws,
+				     (u8)(i * 13 + 7),
+				     small_exp, &small_out_pos);
+		}
+		while (small_out_pos + 10 <= 700) {
+			u32 mlen = (u32)(3 + (small_out_pos % 8));
+			u32 moff = (u32)(16 + (small_out_pos % 110));
+
+			emit_match(&os, static_litlen_lens,
+				   static_litlen_cws,
+				   static_offset_lens,
+				   static_offset_cws,
+				   mlen, moff,
+				   small_exp, &small_out_pos);
+		}
+		emit_eob(&os, static_litlen_lens, static_litlen_cws);
+		ASSERT(flush_bits(&os));
+		small_csize = (size_t)(os.next - small_in);
+	}
+	verify_stream_zlib(small_in, small_csize,
+			   small_exp, small_out_pos);
+
+	/*
+	 * Explicit transitions without slack auto-upgrading first:
+	 * NONE -> SMALL (0-byte), SMALL -> SMALL reuse (small stream),
+	 * SMALL -> SMALL reuse (0-byte again).
+	 */
+	verify_cached_stream(d, gb, empty_static,
+			     sizeof(empty_static), NULL, 0);
+
+	verify_cached_stream(d, gb, small_in,
+			     small_csize, small_exp, small_out_pos);
+
+	verify_cached_stream(d, gb, empty_static,
+			     sizeof(empty_static), NULL, 0);
+
+	/*
+	 * Upgrade SMALL -> COMPOUND via a > 32 KiB static block with
+	 * 25-bit static whole matches (7-bit len + 5-bit off + 13-bit
+	 * extra, offset up to 32768) plus boundary offset 16.
+	 */
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		ASSERT(put_bits(&os, 1, 1)); /* BFINAL = 1 */
+		ASSERT(put_bits(&os, 1, 2)); /* BTYPE = STATIC */
+		for (i = 0; i < 33000; i++) {
+			emit_literal(&os, static_litlen_lens,
+				     static_litlen_cws,
+				     (u8)(i * 17 + 5),
+				     expected_out, &out_pos);
+		}
+		for (i = 0; i < 1000; i++) {
+			u32 mlen = (u32)(3 + (i % 8)); /* 3..10 */
+			u32 moff = 32768 - (u32)((i * 991) % 8192);
+
+			if (i % 16 == 1)
+				moff = 16;
+
+			emit_match(&os, static_litlen_lens,
+				   static_litlen_cws,
+				   static_offset_lens,
+				   static_offset_cws,
+				   mlen, moff, expected_out, &out_pos);
+		}
+		emit_eob(&os, static_litlen_lens, static_litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf,
+			      (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	/* Reuse the larger table for a small block. */
+	verify_cached_stream(d, gb, small_in,
+			     small_csize, small_exp, small_out_pos);
+
+	/* An uncompressed block should preserve the cached table. */
+	verify_cached_stream(d, gb, empty_uncomp,
+			     sizeof(empty_uncomp), NULL, 0);
+
+	verify_cached_stream(d, gb, empty_static,
+			     sizeof(empty_static), NULL, 0);
+
+	/*
+	 * Downgrade COMPOUND -> SMALL after repeated small static blocks,
+	 * then upgrade SMALL -> COMPOUND again via a larger output buffer.
+	 */
+	for (i = 0; i < 10; i++) {
+		verify_cached_stream(d, gb, small_in,
+				     small_csize, small_exp, small_out_pos);
+	}
+	cbuf = gb->cbuf_end - small_csize - FASTLOOP_IN_SLACK;
+	memcpy(cbuf, small_in, small_csize);
+	memset(cbuf + small_csize, 0, FASTLOOP_IN_SLACK);
+	dbuf = gb->dbuf_end - 16384;
+	ASSERT(libdeflate_deflate_decompress(
+			d, cbuf, small_csize + FASTLOOP_IN_SLACK,
+			dbuf, 16384, &aout) == LIBDEFLATE_SUCCESS);
+	ASSERT(aout == small_out_pos);
+	ASSERT(memcmp(dbuf, small_exp, small_out_pos) == 0);
+
+	/* Failed dynamic block header resets COMPOUND -> NONE */
+	cbuf = gb->cbuf_end - sizeof(bad_dyn);
+	memcpy(cbuf, bad_dyn, sizeof(bad_dyn));
+	dbuf = gb->dbuf_end - 64;
+	ASSERT(libdeflate_deflate_decompress(
+			d, cbuf, sizeof(bad_dyn),
+			dbuf, 64, &aout) == LIBDEFLATE_BAD_DATA);
+
+	/* Rebuild NONE -> SMALL, then intra-stream dynamic -> static */
+	verify_cached_stream(d, gb, small_in,
+			     small_csize, small_exp, small_out_pos);
+
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		/* Prepend a dynamic block to invalidate the cached tables. */
+		init_default_lens(litlen_lens, offset_lens);
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+		put_dynamic_block_header(&os, false,
+					 litlen_lens, offset_lens);
+		for (i = 0; i < 64; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws, 'A',
+				     expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+
+		ASSERT(put_bits(&os, 1, 1)); /* BFINAL = 1 */
+		ASSERT(put_bits(&os, 1, 2)); /* BTYPE = STATIC */
+		for (i = 0; i < 140; i++) {
+			emit_literal(&os, static_litlen_lens,
+				     static_litlen_cws,
+				     (u8)(i * 13 + 7),
+				     expected_out, &out_pos);
+		}
+		while (out_pos + 10 <= 10000) {
+			u32 mlen = (u32)(3 + (out_pos % 8));
+			u32 moff = (u32)(16 + (out_pos % 110));
+
+			emit_match(&os, static_litlen_lens,
+				   static_litlen_cws,
+				   static_offset_lens,
+				   static_offset_cws,
+				   mlen, moff, expected_out, &out_pos);
+		}
+		emit_eob(&os, static_litlen_lens, static_litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf,
+			      (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	libdeflate_free_decompressor(d);
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/*
+ * Exercise deep litlen subtables (up to 15-bit codewords) behind an 11- or
+ * 12-bit main table, with an artificially short EOB codeword (eob_len == 2).
+ */
+static void
+test_deep_litlen_subtables(struct libdeflate_decompressor *d,
+			   const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[288];
+	u8 offset_lens[32];
+	u16 litlen_cws[288];
+	u16 offset_cws[32];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		/*
+		 * 'A': 1 (1/2)
+		 * EOB: 2 (1/4) -> eob_len == 2, much shorter than max_cw (15)
+		 * 'B': 3, 'C': 4, ..., 'M': 14, 'N': 15, 257 (len 3): 15
+		 * Sum = 1/2 + 1/4 + 1/8 + ... + 1/16384 + 2/32768 = 1.
+		 */
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		litlen_lens['A'] = 1;
+		litlen_lens[EOB_SYM] = 2;
+		for (i = 0; i < 12; i++)
+			litlen_lens['B' + i] = (u8)(3 + i); /* 'B'..='M': 3..14 */
+		litlen_lens['N'] = 15;
+		litlen_lens[257] = 15;
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		offset_lens[13] = 1;
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 200; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws, 'A',
+				     expected_out, &out_pos);
+		}
+		/* Interleave 15-bit literals and 15-bit matches inside fastloop */
+		for (i = 0; i < 500; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws, 'N',
+				     expected_out, &out_pos);
+			emit_literal(&os, litlen_lens, litlen_cws, 'A',
+				     expected_out, &out_pos);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   3, 128, expected_out, &out_pos);
+			emit_literal(&os, litlen_lens, litlen_cws, 'M',
+				     expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	/* Short EOB with many 15-bit codewords (previously enough 288 9 15). */
+	{
+		static const unsigned sub_counts[6] = { 3, 221, 57, 1, 1, 2 };
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+		size_t s;
+		unsigned t = 0, rem = sub_counts[0];
+
+		litlen_lens[0] = 1;
+		litlen_lens[1] = 2;
+		litlen_lens[EOB_SYM] = 3;
+		for (s = 0; s < 288; s++) {
+			if (s == 0 || s == 1 || s == EOB_SYM)
+				continue;
+			while (rem == 0) {
+				t++;
+				rem = sub_counts[t];
+			}
+			litlen_lens[s] = (u8)(10 + t);
+			rem--;
+		}
+		/* Put emitted symbols 255 and 285 at len 15 (subtables[341]). */
+		litlen_lens[286] = litlen_lens[255];
+		litlen_lens[255] = 15;
+		litlen_lens[287] = litlen_lens[285];
+		litlen_lens[285] = 15;
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		offset_lens[1] = 1;
+		compute_canonical_codewords(litlen_lens, 288, litlen_cws);
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		/* Skip zlib since HLIT > 29 (288 > 286). */
+		put_dynamic_block_header_n(&os, true, litlen_lens, 288,
+					   offset_lens, NUM_OFFSET_SYMS);
+		for (s = 0; s < 256; s++) {
+			emit_literal(&os, litlen_lens, litlen_cws, (u8)s,
+				     expected_out, &out_pos);
+		}
+		for (i = 0; i < 120; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)(i % 256), expected_out, &out_pos);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   258, 1, expected_out, &out_pos);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   3, 2, expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream_libdeflate(d, gb, in_buf,
+					 (size_t)(os.next - in_buf),
+					 expected_out, out_pos);
+	}
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Exercise consecutive 25-bit (64-bit) and 24-bit (32-bit) matches. */
+static void
+test_whole_match_widths(struct libdeflate_decompressor *d,
+			const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	struct output_bitstream os = {
+		.next = in_buf,
+		.end = in_buf + GUARDED_BUF_SIZE,
+	};
+	size_t out_pos = 0;
+
+	/*
+	 * Keep the shortest length codeword below the literal-dominated cutoff
+	 * so whole-match entries are built (259 at 2 bits vs. shortest literal
+	 * at 3 bits).  Sum*4096:
+	 *   259: 2 (1024), 'B'/'C'/285: 3 (1536),
+	 *   'A'/260..268 (10 syms): 5 (1280), 258/'D'/'E': 6 (192),
+	 *   257: 7 (32), 'F': 8 (16), 'G': 9 (8), 'H': 10 (4),
+	 *   'I': 11 (2), 'J'/EOB: 12 (2) -> total == 4096.
+	 */
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens[259] = 2;
+	litlen_lens['B'] = 3;
+	litlen_lens['C'] = 3;
+	litlen_lens[285] = 3;
+	litlen_lens['A'] = 5;
+	for (i = 260; i <= 268; i++)
+		litlen_lens[i] = 5; /* 265..267 also need an extra bit */
+	litlen_lens[258] = 6;       /* 6 + 5 + 13 = 24 bits */
+	litlen_lens['D'] = 6;
+	litlen_lens['E'] = 6;
+	litlen_lens[257] = 7;       /* 7 + 5 + 13 = 25 bits */
+	litlen_lens['F'] = 8;
+	litlen_lens['G'] = 9;
+	litlen_lens['H'] = 10;
+	litlen_lens['I'] = 11;
+	litlen_lens['J'] = 12;
+	litlen_lens[EOB_SYM] = 12;
+
+	for (i = 0; i < 2; i++)
+		offset_lens[i] = 4;
+	for (; i < NUM_OFFSET_SYMS; i++)
+		offset_lens[i] = 5;
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+				    litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS, offset_cws);
+
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 258; i++) {
+		emit_literal(&os, litlen_lens, litlen_cws,
+			     (u8)('A' + (i % 10)),
+			     expected_out, &out_pos);
+	}
+	while (out_pos < 32768) {
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   258, 257, expected_out, &out_pos);
+	}
+	/*
+	 * Repeat each maximum-width match twice.  Vary the offset
+	 * independently of the length so every length gets tested
+	 * on both sides of the offset boundary.
+	 */
+	for (i = 0; i < 600; i++) {
+		u32 off = (u32)(24577 + ((i * 997) % 8192));
+		u32 mlen = (u32)(3 + (i % 15));
+		u32 dist = i % 4 < 2 ? 16 + (u32)(i % 4) : off;
+		u32 k;
+
+		for (k = 0; k < 4; k++) {
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   3 + k / 2, off, expected_out, &out_pos);
+		}
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   mlen, dist, expected_out, &out_pos);
+	}
+	emit_eob(&os, litlen_lens, litlen_cws);
+	ASSERT(flush_bits(&os));
+	verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+		      expected_out, out_pos);
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Fuse offset codewords that normally require a subtable lookup. */
+static void
+test_whole_match_offset_subtables(struct libdeflate_decompressor *d,
+				  const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	struct output_bitstream os = {
+		.next = in_buf,
+		.end = in_buf + GUARDED_BUF_SIZE,
+	};
+	size_t out_pos = 0;
+
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens[257] = 1; /* len 3: pairs with 9, 10, 11-bit offs */
+	litlen_lens[265] = 2; /* 11..12: 3 bits including extra bit */
+	for (i = 0; i < 8; i++)
+		litlen_lens['A' + i] = (u8)(3 + i);
+	litlen_lens['I'] = 11;
+	litlen_lens[EOB_SYM] = 11;
+
+	/*
+	 * Offset symbols 0..7 (1..16) at len 1..8, sym 8 (17..24) at
+	 * len 9, sym 9 (25..32) at len 10, syms 10 (33..48) and 29
+	 * (24577..32768) at len 11.
+	 */
+	memset(offset_lens, 0, sizeof(offset_lens));
+	for (i = 0; i < 8; i++)
+		offset_lens[i] = (u8)(i + 1);
+	offset_lens[8] = 9;
+	offset_lens[9] = 10;
+	offset_lens[10] = 11;
+	offset_lens[29] = 11;
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+				    litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+				    offset_cws);
+
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 33000; i++) {
+		emit_literal(&os, litlen_lens, litlen_cws,
+			     (u8)('A' + (i % 9)),
+			     expected_out, &out_pos);
+	}
+	for (i = 0; i < 300; i++) {
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   3, (u32)(17 + (i % 8)),
+			   expected_out, &out_pos);
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   3, (u32)(25 + (i % 8)),
+			   expected_out, &out_pos);
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   3, (u32)(33 + (i % 16)),
+			   expected_out, &out_pos);
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   3, (u32)(24577 + ((i * 13) % 8192)),
+			   expected_out, &out_pos);
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   (i & 1) ? 12 : 11, (u32)(17 + (i % 8)),
+			   expected_out, &out_pos);
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   12, 16, expected_out, &out_pos);
+	}
+	emit_eob(&os, litlen_lens, litlen_cws);
+	ASSERT(flush_bits(&os));
+	verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+		      expected_out, out_pos);
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Only whole matches extend this table (from max_codeword_len 10 to 11). */
+static void
+test_matches_without_literals(struct libdeflate_decompressor *d,
+			      const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	struct output_bitstream os = {
+		.next = in_buf,
+		.end = in_buf + GUARDED_BUF_SIZE,
+	};
+	size_t out_pos = 0;
+
+	emit_history(&os, expected_out, &out_pos, 200, 3);
+
+	/* Block 2 contains only matches and EOB. */
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	for (i = 0; i < 10; i++)
+		litlen_lens[257 + i] = (u8)(i + 1);
+	/* Give the 9-bit codeword to a length with no extra bits. */
+	litlen_lens[265] = 1;
+	litlen_lens[257] = 9;
+	litlen_lens[EOB_SYM] = 10;
+	memset(offset_lens, 0, sizeof(offset_lens));
+	offset_lens[8] = 1;  /* off 17..24 */
+	offset_lens[9] = 2;  /* off 25..32 (9 + 2 = 11 > max_codeword_len) */
+	offset_lens[10] = 2; /* off 33..48 */
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+				    litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+				    offset_cws);
+
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 1000; i++) {
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws,
+			   (u32)(3 + (i % 12)),
+			   (u32)(17 + (i % 32)),
+			   expected_out, &out_pos);
+	}
+	emit_eob(&os, litlen_lens, litlen_cws);
+	ASSERT(flush_bits(&os));
+	verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+		      expected_out, out_pos);
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Test empty and single-symbol offset codes with compound entries enabled. */
+static void
+test_incomplete_offsets(struct libdeflate_decompressor *d,
+			const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	int mode;
+
+	for (mode = 0; mode < 2; mode++) {
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		litlen_lens['A'] = 1;
+		litlen_lens['B'] = 2;
+		litlen_lens[257] = 3;
+		for (i = 0; i < 6; i++)
+			litlen_lens['C' + i] = (u8)(4 + i);
+		litlen_lens['I'] = 10;
+		litlen_lens[EOB_SYM] = 10;
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		if (mode == 1)
+			offset_lens[8] = 1; /* 1 symbol: off 17..24 */
+		compute_canonical_codewords(litlen_lens,
+					    NUM_LITLEN_SYMS,
+					    litlen_cws);
+		compute_canonical_codewords(offset_lens,
+					    NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		put_dynamic_block_header(&os, true, litlen_lens,
+					 offset_lens);
+		for (i = 0; i < 9000; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + (i % 9)),
+				     expected_out, &out_pos);
+		}
+		if (mode == 1) {
+			for (i = 0; i < 100; i++) {
+				emit_match(&os, litlen_lens, litlen_cws,
+					   offset_lens, offset_cws,
+					   3, (u32)(17 + (i % 8)),
+					   expected_out, &out_pos);
+			}
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf,
+			      (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/* Check output space and offsets for whole matches in the generic loop. */
+static void
+test_whole_match_tail(struct libdeflate_decompressor *d,
+		      const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS];
+	u16 offset_cws[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	struct output_bitstream os = {
+		.next = in_buf,
+		.end = in_buf + GUARDED_BUF_SIZE,
+	};
+	size_t out_pos = 0;
+	size_t csize, delta, aout = 0;
+	u8 *cbuf, *dbuf;
+
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens['A'] = 1;
+	litlen_lens['B'] = 2;
+	litlen_lens[267] = 3; /* len 15..16 */
+	for (i = 0; i < 6; i++)
+		litlen_lens['C' + i] = (u8)(4 + i);
+	litlen_lens['I'] = 10;
+	litlen_lens[EOB_SYM] = 10;
+	memset(offset_lens, 0, sizeof(offset_lens));
+	offset_lens[8] = 1; /* off 17..24 */
+	offset_lens[9] = 1; /* off 25..32 */
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+				    litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+				    offset_cws);
+
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 9000; i++) {
+		emit_literal(&os, litlen_lens, litlen_cws,
+			     (i & 1) ? 'B' : 'A',
+			     expected_out, &out_pos);
+	}
+	/* End with a length-16 whole match in the generic loop */
+	emit_match(&os, litlen_lens, litlen_cws,
+		   offset_lens, offset_cws,
+		   16, 20, expected_out, &out_pos);
+	emit_eob(&os, litlen_lens, litlen_cws);
+	ASSERT(flush_bits(&os));
+	csize = (size_t)(os.next - in_buf);
+	verify_stream(d, gb, in_buf, csize, expected_out, out_pos);
+
+	cbuf = gb->cbuf_end - csize;
+	memcpy(cbuf, in_buf, csize);
+	for (delta = 1; delta <= 17; delta++) {
+		size_t avail = out_pos - delta;
+
+		dbuf = gb->dbuf_end - avail;
+		ASSERT(libdeflate_deflate_decompress(
+				d, cbuf, csize, dbuf, avail,
+				&aout) == LIBDEFLATE_INSUFFICIENT_SPACE);
+	}
+	dbuf = gb->dbuf_end - (out_pos + 1);
+	ASSERT(libdeflate_deflate_decompress(
+			d, cbuf, csize, dbuf, out_pos + 1,
+			NULL) == LIBDEFLATE_SHORT_OUTPUT);
+
+	/* Invalid whole-match offset (17 > 16) in the generic loop */
+	memset(&os, 0, sizeof(os));
+	os.next = in_buf;
+	os.end = in_buf + GUARDED_BUF_SIZE;
+	out_pos = 0;
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 16; i++) {
+		emit_literal(&os, litlen_lens, litlen_cws, 'A',
+			     expected_out, &out_pos);
+	}
+	ASSERT(put_bits(&os, litlen_cws[267], litlen_lens[267]));
+	ASSERT(put_bits(&os, 1, 1)); /* len 16 */
+	ASSERT(put_bits(&os, offset_cws[8], offset_lens[8]));
+	ASSERT(put_bits(&os, 0, 3)); /* offset 17 > 16 */
+	for (i = 0; i < 4500; i++)
+		ASSERT(put_bits(&os, litlen_cws['A'], litlen_lens['A']));
+	emit_eob(&os, litlen_lens, litlen_cws);
+	ASSERT(flush_bits(&os));
+	csize = (size_t)(os.next - in_buf);
+	cbuf = gb->cbuf_end - csize;
+	memcpy(cbuf, in_buf, csize);
+	dbuf = gb->dbuf_end - 8192;
+	ASSERT(libdeflate_deflate_decompress(
+			d, cbuf, csize, dbuf, 8192,
+			&aout) == LIBDEFLATE_BAD_DATA);
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/*
+ * Exercise decompress_fastloop_simple(): invalid offsets starting at zero
+ * history, 1..4 consecutive literals before EOB/matches/subtables, and
+ * litlen and offset subtables inside the small-buffer fastloop.
+ */
+static void
+test_small_buffer_fastloop(struct libdeflate_decompressor *d,
+			   const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS], offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS], offset_cws[NUM_OFFSET_SYMS];
+	u8 in[1024], expected[1024];
+	size_t i;
+
+	/*
+	 * 1. Invalid match offsets inside decompress_fastloop_simple(),
+	 *    starting at out_pos == 0 (zero history) and after 1, 2, 3, and
+	 *    128 literals.
+	 */
+	{
+		static const struct {
+			size_t seed;
+			u32 off_sym;
+			u32 extra_bits;
+		} cases[] = {
+			{ 0, 0, 0 },     /* offset 1 at out_pos 0 */
+			{ 1, 1, 0 },     /* offset 2 at out_pos 1 */
+			{ 2, 2, 0 },     /* offset 3 at out_pos 2 */
+			{ 3, 3, 0 },     /* offset 4 at out_pos 3 */
+			{ 128, 14, 6 },  /* offset 129 at out_pos 128 */
+		};
+
+		init_default_lens(litlen_lens, offset_lens);
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+		for (i = 0; i < ARRAY_LEN(cases); i++) {
+			struct output_bitstream os = {
+				.next = in,
+				.end = in + sizeof(in),
+			};
+			size_t n = 0, csize, actual_out = 0;
+			u8 *cbuf, *out;
+
+			put_dynamic_block_header(&os, true, litlen_lens,
+						 offset_lens);
+			while (n < cases[i].seed) {
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)('A' + (n % 16)),
+					     expected, &n);
+			}
+			ASSERT(put_bits(&os, litlen_cws[257],
+					litlen_lens[257]));
+			ASSERT(put_bits(&os, offset_cws[cases[i].off_sym],
+					offset_lens[cases[i].off_sym]));
+			if (cases[i].extra_bits != 0)
+				ASSERT(put_bits(&os, 0, cases[i].extra_bits));
+			emit_eob(&os, litlen_lens, litlen_cws);
+			ASSERT(flush_bits(&os));
+			csize = (size_t)(os.next - in);
+
+			cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+			memcpy(cbuf, in, csize);
+			memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+			out = gb->dbuf_end - 1024;
+			ASSERT(libdeflate_deflate_decompress(
+					d, cbuf, csize + FASTLOOP_IN_SLACK,
+					out, 1024, &actual_out) ==
+			       LIBDEFLATE_BAD_DATA);
+		}
+	}
+
+	/*
+	 * 2. Unrolled literal transitions (1..4 literals) and litlen/offset
+	 *    subtables inside decompress_fastloop_simple().
+	 *    Litlen tree (table_bits == 11, with 15-bit subtable symbols):
+	 *      'A': 1, EOB: 2, 257 (len 3): 3, 'B'..'L': 4..14,
+	 *      'M' (subtable literal): 15, 258 (subtable len 4): 15.
+	 *    Offset tree (main table <= 8, subtable 9..15):
+	 *      sym 0..13: 1..14, sym 14 (129..192): 15, sym 15 (193..256): 15.
+	 */
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens['A'] = 1;
+	litlen_lens[EOB_SYM] = 2;
+	litlen_lens[257] = 3;
+	for (i = 0; i < 11; i++)
+		litlen_lens['B' + i] = (u8)(4 + i);
+	litlen_lens['M'] = 15;
+	litlen_lens[258] = 15;
+	memset(offset_lens, 0, sizeof(offset_lens));
+	for (i = 0; i < 14; i++)
+		offset_lens[i] = (u8)(i + 1);
+	offset_lens[14] = 15;
+	offset_lens[15] = 15;
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS, offset_cws);
+
+	/* 1..4 fast literals followed directly by EOB */
+	for (i = 1; i <= 4; i++) {
+		struct output_bitstream os = {
+			.next = in,
+			.end = in + sizeof(in),
+		};
+		size_t n = 0, csize, actual_in, actual_out;
+		u8 *cbuf, *out;
+		size_t k;
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (k = 0; k < i; k++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + k), expected, &n);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		csize = (size_t)(os.next - in);
+		verify_stream_zlib(in, csize, expected, n);
+
+		cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+		memcpy(cbuf, in, csize);
+		memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+		out = gb->dbuf_end - 1024;
+		ASSERT(libdeflate_deflate_decompress_ex(
+				d, cbuf, csize + FASTLOOP_IN_SLACK,
+				out, 1024, &actual_in, &actual_out) ==
+		       LIBDEFLATE_SUCCESS);
+		ASSERT(actual_in == csize && actual_out == n);
+		ASSERT(memcmp(out, expected, n) == 0);
+	}
+
+	/* Interleave 1..4 fast literals with matches and subtable lookups */
+	{
+		static const u32 offs[] = { 1, 17, 129, 97 };
+		struct output_bitstream os = {
+			.next = in,
+			.end = in + sizeof(in),
+		};
+		size_t n = 0, csize, actual_in, actual_out;
+		u8 *cbuf, *out;
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 130; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('A' + (i % 7)), expected, &n);
+		}
+		for (i = 0; i < 8; i++) {
+			size_t nlits = 1 + (i % 4);
+			u32 off = offs[i % ARRAY_LEN(offs)];
+			size_t k;
+
+			/* nlits fast literals -> fast split match */
+			for (k = 0; k < nlits; k++) {
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)('A' + k), expected, &n);
+			}
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   3, off, expected, &n);
+			/* nlits fast literals -> subtable literal 'M' */
+			for (k = 0; k < nlits; k++) {
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)('A' + k), expected, &n);
+			}
+			emit_literal(&os, litlen_lens, litlen_cws, 'M',
+				     expected, &n);
+			/* nlits fast literals -> subtable match (len 4) */
+			for (k = 0; k < nlits; k++) {
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)('A' + k), expected, &n);
+			}
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws,
+				   4, off, expected, &n);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		csize = (size_t)(os.next - in);
+		verify_stream_zlib(in, csize, expected, n);
+
+		/* Exact guarded buffer */
+		cbuf = gb->cbuf_end - csize;
+		memcpy(cbuf, in, csize);
+		out = gb->dbuf_end - n;
+		ASSERT(libdeflate_deflate_decompress_ex(
+				d, cbuf, csize, out, n,
+				&actual_in, &actual_out) ==
+		       LIBDEFLATE_SUCCESS);
+		ASSERT(actual_in == csize && actual_out == n);
+		ASSERT(memcmp(out, expected, n) == 0);
+
+		/* Keep the small-buffer fastloop running through EOB. */
+		ASSERT(n + 512 <= 2048);
+		cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+		memcpy(cbuf, in, csize);
+		memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+		out = gb->dbuf_end - 2048;
+		ASSERT(libdeflate_deflate_decompress_ex(
+				d, cbuf, csize + FASTLOOP_IN_SLACK,
+				out, 2048, &actual_in, &actual_out) ==
+		       LIBDEFLATE_SUCCESS);
+		ASSERT(actual_in == csize && actual_out == n);
+		ASSERT(memcmp(out, expected, n) == 0);
+	}
+}
+
+/*
+ * The small-buffer fastloop can copy a match with exactly 47 bytes to
+ * spare.  With less space it must leave the entire match, including the
+ * length codeword and extra bits, for the generic loop to decode again.
+ * Also sweep 1..4 trailing literals across the 47-byte boundary, including
+ * three unrolled literals starting at out_fastloop_end - 1.
+ */
+static void
+test_small_buffer_matches(struct libdeflate_decompressor *d,
+			  const struct guarded_buffers *gb)
+{
+	static const u32 lengths[] = { 3, 48, 241, 258 };
+	static const u32 offsets[] = { 1, 7, 17 };
+	u8 litlen_lens[NUM_LITLEN_SYMS], offset_lens[NUM_OFFSET_SYMS];
+	u16 litlen_cws[NUM_LITLEN_SYMS], offset_cws[NUM_OFFSET_SYMS];
+	u8 in[512], expected[512];
+	size_t i, j;
+
+	init_default_lens(litlen_lens, offset_lens);
+	compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS, litlen_cws);
+	compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS, offset_cws);
+	for (i = 0; i < ARRAY_LEN(lengths); i++) {
+		for (j = 0; j < ARRAY_LEN(offsets); j++) {
+			struct output_bitstream os = {
+				.next = in,
+				.end = in + sizeof(in),
+			};
+			size_t n = 0, csize, avail;
+			u8 *cbuf;
+
+			put_dynamic_block_header(&os, true, litlen_lens,
+						 offset_lens);
+			while (n < offsets[j])
+				emit_literal(&os, litlen_lens, litlen_cws,
+					     (u8)n, expected, &n);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws, lengths[i],
+				   offsets[j], expected, &n);
+			emit_eob(&os, litlen_lens, litlen_cws);
+			ASSERT(flush_bits(&os));
+			csize = (size_t)(os.next - in);
+			verify_stream_zlib(in, csize, expected, n);
+
+			/* Keep the input bound from ending the fastloop. */
+			cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+			memcpy(cbuf, in, csize);
+			memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+			for (avail = n - 1; avail <= n + 48; avail++) {
+				u8 *out = gb->dbuf_end - avail;
+				size_t actual_in, actual_out;
+				enum libdeflate_result res;
+
+				res = libdeflate_deflate_decompress_ex(d, cbuf,
+					csize + FASTLOOP_IN_SLACK, out, avail,
+					&actual_in, &actual_out);
+				if (avail < n) {
+					ASSERT(res ==
+					       LIBDEFLATE_INSUFFICIENT_SPACE);
+					continue;
+				}
+				ASSERT(res == LIBDEFLATE_SUCCESS);
+				ASSERT(actual_in == csize);
+				ASSERT(actual_out == n);
+				ASSERT(memcmp(out, expected, n) == 0);
+			}
+		}
+	}
+
+	/* Sweep 1..4 literals across out_fastloop_end (47 bytes from end). */
+	for (i = 1; i <= 4; i++) {
+		struct output_bitstream os = {
+			.next = in,
+			.end = in + sizeof(in),
+		};
+		size_t n = 0, csize, avail;
+		u8 *cbuf;
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (j = 0; j < i; j++)
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)('a' + j), expected, &n);
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		csize = (size_t)(os.next - in);
+		verify_stream_zlib(in, csize, expected, n);
+
+		cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+		memcpy(cbuf, in, csize);
+		memset(cbuf + csize, 0xA5, FASTLOOP_IN_SLACK);
+		for (avail = n - 1; avail <= n + 48; avail++) {
+			u8 *out = gb->dbuf_end - avail;
+			size_t actual_in, actual_out;
+			enum libdeflate_result res;
+
+			res = libdeflate_deflate_decompress_ex(d, cbuf,
+				csize + FASTLOOP_IN_SLACK, out, avail,
+				&actual_in, &actual_out);
+			if (avail < n) {
+				ASSERT(res == LIBDEFLATE_INSUFFICIENT_SPACE);
+				continue;
+			}
+			ASSERT(res == LIBDEFLATE_SUCCESS);
+			ASSERT(actual_in == csize);
+			ASSERT(actual_out == n);
+			ASSERT(memcmp(out, expected, n) == 0);
+		}
+	}
+}
+
+/* A complete code without EOB cannot terminate the block. */
+static void
+test_missing_eob(struct libdeflate_decompressor *d,
+		 const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[NUM_LITLEN_SYMS];
+	u8 offset_lens[NUM_OFFSET_SYMS];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+	struct output_bitstream os = {
+		.next = in_buf,
+		.end = in_buf + GUARDED_BUF_SIZE,
+	};
+	size_t csize, aout = 0;
+	u8 *cbuf, *dbuf;
+
+	memset(litlen_lens, 0, sizeof(litlen_lens));
+	litlen_lens['A'] = 1;
+	litlen_lens['B'] = 1;
+	memset(offset_lens, 0, sizeof(offset_lens));
+	offset_lens[0] = 1;
+	offset_lens[1] = 1;
+	put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+	for (i = 0; i < 300; i++)
+		ASSERT(put_bits(&os, 0, 1));
+	ASSERT(flush_bits(&os));
+	csize = (size_t)(os.next - in_buf);
+	cbuf = gb->cbuf_end - csize;
+	memcpy(cbuf, in_buf, csize);
+	dbuf = gb->dbuf_end - 8192;
+	ASSERT(libdeflate_deflate_decompress(
+			d, cbuf, csize, dbuf, 8192,
+			&aout) == LIBDEFLATE_BAD_DATA);
+
+	free(in_buf);
+}
+
+/* Use a fixed seed for reproducibility across platforms. */
+static u32
+next_value(u32 *state)
+{
+	*state ^= *state << 13;
+	*state ^= *state >> 17;
+	*state ^= *state << 5;
+	return *state;
+}
+
+/* Splitting a leaf into two children preserves completeness. */
+static void
+generate_lens(u8 lens[], unsigned n, u32 *state)
+{
+	unsigned i;
+
+	lens[0] = 0;
+	for (i = 1; i < n; i++) {
+		unsigned j = next_value(state) % i;
+
+		while (lens[j] == MAX_CODEWORD_LEN)
+			j = (j + 1) % i;
+		lens[j]++;
+		lens[i] = lens[j];
+	}
+}
+
+/*
+ * Check every length/offset symbol pair under a variety of complete codes.
+ * The expected output comes directly from the tokens, independently of the
+ * Huffman codes.  verify_stream() also checks the encoded stream with zlib.
+ */
+static void
+test_generated_codes(struct libdeflate_decompressor *d,
+		     const struct guarded_buffers *gb)
+{
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	u32 state = 1;
+	unsigned trial;
+
+	for (trial = 0; trial < 64; trial++) {
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		u8 litlen_lens[NUM_LITLEN_SYMS], offset_lens[NUM_OFFSET_SYMS];
+		u16 litlen_cws[NUM_LITLEN_SYMS], offset_cws[NUM_OFFSET_SYMS];
+		size_t out_pos = 0;
+		unsigned i, j;
+
+		generate_lens(litlen_lens, NUM_LITLEN_SYMS, &state);
+		generate_lens(offset_lens, NUM_OFFSET_SYMS, &state);
+		/* Alternate short and long EOBs to vary the main table size. */
+		for (i = 0; i < 256; i++) {
+			u8 len = litlen_lens[EOB_SYM];
+
+			if ((trial & 1) ? litlen_lens[i] > len :
+					  litlen_lens[i] < len) {
+				litlen_lens[EOB_SYM] = litlen_lens[i];
+				litlen_lens[i] = len;
+			}
+		}
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		/* Make every offset valid, including 32768. */
+		emit_history(&os, expected_out, &out_pos, 32768, trial);
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 256; i++) {
+			emit_literal(&os, litlen_lens, litlen_cws, (u8)i,
+				     expected_out, &out_pos);
+		}
+		for (i = 0; i < ARRAY_LEN(length_slots); i++) {
+			for (j = 0; j < ARRAY_LEN(offset_slots); j++) {
+				u32 len = length_slots[i].base;
+				u32 off = offset_slots[j].base;
+
+				/* Keep 258 in the last slot, not symbol 284. */
+				if (i + 1 < ARRAY_LEN(length_slots))
+					len += next_value(&state) %
+					       (length_slots[i + 1].base - len);
+				off += next_value(&state) %
+				       (1U << offset_slots[j].extra_bits);
+				ASSERT(out_pos + len <= GUARDED_BUF_SIZE);
+				emit_match(&os, litlen_lens, litlen_cws,
+					   offset_lens, offset_cws, len, off,
+					   expected_out, &out_pos);
+			}
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+	free(in_buf);
+	free(expected_out);
+}
+
+/*
+ * Exercise inline litlen subtable decoding with a short EOB codeword and many
+ * codewords longer than the main table across all three fastloops:
+ * FASTLOOP_CHECKED, FASTLOOP_UNCHECKED (> 32 KiB), and FASTLOOP_SIMPLE (both
+ * without whole matches and near the end of the output buffer).
+ */
+static void
+test_subtables_all_fastloops(struct libdeflate_decompressor *d,
+			     const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[288];
+	u8 offset_lens[32];
+	u16 litlen_cws[288];
+	u16 offset_cws[32];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	unsigned mode;
+
+	/*
+	 * mode 0: whole-match table (257 at len 3, offset 13 at len 1) ->
+	 *         exercises FASTLOOP_CHECKED then FASTLOOP_UNCHECKED.
+	 * mode 1: no whole matches (all lengths >= 6) -> exercises
+	 *         FASTLOOP_SIMPLE across > 32 KiB.
+	 */
+	for (mode = 0; mode < 2; mode++) {
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0, i;
+
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		litlen_lens[EOB_SYM] = 2;	/* 1/4 */
+		litlen_lens['A'] = 2;		/* 1/4 */
+		if (mode == 0) {
+			litlen_lens[257] = 3;	/* 1/8 (len 3, whole-matchable) */
+			litlen_lens['B'] = 3;	/* 1/8 */
+		} else {
+			litlen_lens['B'] = 2;	/* 1/4 */
+		}
+		/* Fill remaining 1/4 with 13..15-bit symbols + 258-byte match */
+		litlen_lens['C'] = 3;		/* 1/8 */
+		litlen_lens['D'] = 4;		/* 1/16 */
+		litlen_lens['E'] = 5;		/* 1/32 */
+		litlen_lens['F'] = 6;		/* 1/64 */
+		litlen_lens['G'] = 7;		/* 1/128 */
+		litlen_lens['H'] = 8;		/* 1/256 */
+		litlen_lens['I'] = 9;		/* 1/512 */
+		litlen_lens['J'] = 10;		/* 1/1024 */
+		litlen_lens['K'] = 11;		/* 1/2048 */
+		litlen_lens['L'] = 12;		/* 1/4096 */
+		litlen_lens['M'] = 13;		/* 1/8192 */
+		litlen_lens['N'] = 14;		/* 1/16384 */
+		litlen_lens['O'] = 15;		/* 1/32768 */
+		litlen_lens[285] = 15;		/* 1/32768 (len 258, subtable) */
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;	/* dist 1 */
+		offset_lens[13] = 1;	/* dist 97..128 */
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 200; i++)
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (i & 1) ? 'A' : 'B', expected_out,
+				     &out_pos);
+		while (out_pos + 300 < 40000) {
+			emit_literal(&os, litlen_lens, litlen_cws, 'O',
+				     expected_out, &out_pos);
+			emit_literal(&os, litlen_lens, litlen_cws, 'N',
+				     expected_out, &out_pos);
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws, 258, 128,
+				   expected_out, &out_pos);
+			if (mode == 0) {
+				emit_match(&os, litlen_lens, litlen_cws,
+					   offset_lens, offset_cws, 3, 128,
+					   expected_out, &out_pos);
+			} else {
+				emit_literal(&os, litlen_lens, litlen_cws, 'M',
+					     expected_out, &out_pos);
+			}
+		}
+		/* End with a subtable match near the end of the buffer. */
+		emit_match(&os, litlen_lens, litlen_cws,
+			   offset_lens, offset_cws, 258, 1,
+			   expected_out, &out_pos);
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	free(in_buf);
+	free(expected_out);
+}
+
+/*
+ * Exercise FASTLOOP_SIMPLE on large (> 32 KiB) buffers:
+ *  1. A non-compound dynamic block (254 literals at length 8 and 2 at length 9,
+ *     so no pair fits in 12 bits) decoded into a > 40 KiB buffer.
+ *  2. An invalid match offset in a non-compound dynamic block on a large buffer.
+ *  3. A 2-literal-only dynamic block (only short literals, no whole matches)
+ *     decoded into a > 40 KiB buffer.
+ */
+static void
+test_simple_fastloop_large_buffer(struct libdeflate_decompressor *d,
+				  const struct guarded_buffers *gb)
+{
+	u8 litlen_lens[288];
+	u8 offset_lens[32];
+	u16 litlen_cws[288];
+	u16 offset_cws[32];
+	u8 *in_buf = xmalloc(GUARDED_BUF_SIZE);
+	u8 *expected_out = xmalloc(GUARDED_BUF_SIZE);
+	size_t i;
+
+	/*
+	 * 1. Non-compound dynamic block: 254 literals at len 8, plus 2
+	 *    literals, EOB, and len 258 at len 9 (254/256 + 4/512 = 1).  All
+	 *    codewords are >= 8 bits, so no compound pair fits in 12 bits.
+	 */
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		for (i = 0; i < 254; i++)
+			litlen_lens[i] = 8;
+		litlen_lens[254] = 9;
+		litlen_lens[255] = 9;
+		litlen_lens[EOB_SYM] = 9;
+		litlen_lens[285] = 9; /* len 258 */
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		offset_lens[13] = 1;
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 300; i++)
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)(i & 0xFF), expected_out, &out_pos);
+		while (out_pos + 300 < 40000) {
+			emit_match(&os, litlen_lens, litlen_cws,
+				   offset_lens, offset_cws, 258, 128,
+				   expected_out, &out_pos);
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     (u8)(out_pos & 0xFF), expected_out,
+				     &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+
+		/* 2. Invalid match offset at zero history in a large buffer. */
+		os.next = in_buf;
+		os.bitbuf = 0;
+		os.bitcount = 0;
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		ASSERT(put_bits(&os, litlen_cws[285], litlen_lens[285]));
+		ASSERT(put_bits(&os, offset_cws[0], offset_lens[0]));
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		{
+			size_t csize = (size_t)(os.next - in_buf);
+			u8 *cbuf = gb->cbuf_end - csize - FASTLOOP_IN_SLACK;
+
+			memcpy(cbuf, in_buf, csize);
+			memset(cbuf + csize, 0, FASTLOOP_IN_SLACK);
+			ASSERT(libdeflate_deflate_decompress(
+					d, cbuf, csize + FASTLOOP_IN_SLACK,
+					gb->dbuf_end - 40000, 40000, NULL) ==
+			       LIBDEFLATE_BAD_DATA);
+		}
+	}
+
+	/* 3. 2-literal-only dynamic block decoded into a > 40 KiB buffer. */
+	{
+		struct output_bitstream os = {
+			.next = in_buf,
+			.end = in_buf + GUARDED_BUF_SIZE,
+		};
+		size_t out_pos = 0;
+
+		memset(litlen_lens, 0, sizeof(litlen_lens));
+		litlen_lens['A'] = 1;
+		litlen_lens['C'] = 2;
+		litlen_lens['G'] = 3;
+		litlen_lens['T'] = 4;
+		litlen_lens[EOB_SYM] = 4;
+		compute_canonical_codewords(litlen_lens, NUM_LITLEN_SYMS,
+					    litlen_cws);
+
+		memset(offset_lens, 0, sizeof(offset_lens));
+		offset_lens[0] = 1;
+		compute_canonical_codewords(offset_lens, NUM_OFFSET_SYMS,
+					    offset_cws);
+
+		put_dynamic_block_header(&os, true, litlen_lens, offset_lens);
+		for (i = 0; i < 40001; i++) {
+			static const u8 bases[4] = { 'A', 'C', 'G', 'T' };
+
+			emit_literal(&os, litlen_lens, litlen_cws,
+				     bases[(i * 7 + (i >> 3)) & 3],
+				     expected_out, &out_pos);
+		}
+		emit_eob(&os, litlen_lens, litlen_cws);
+		ASSERT(flush_bits(&os));
+		verify_stream(d, gb, in_buf, (size_t)(os.next - in_buf),
+			      expected_out, out_pos);
+	}
+
+	free(in_buf);
+	free(expected_out);
+}
+
 int
 tmain(int argc, tchar *argv[])
 {
@@ -2751,6 +4405,20 @@ tmain(int argc, tchar *argv[])
 	test_12bit_and_enough_tables(d, &gb);
 	test_compound_and_match_boundaries(d, &gb);
 	test_32k_fastloop_split(d, &gb);
+	test_whole_match_history(d, &gb);
+	test_static_table_cache(&gb);
+	test_deep_litlen_subtables(d, &gb);
+	test_whole_match_widths(d, &gb);
+	test_whole_match_offset_subtables(d, &gb);
+	test_matches_without_literals(d, &gb);
+	test_incomplete_offsets(d, &gb);
+	test_whole_match_tail(d, &gb);
+	test_small_buffer_fastloop(d, &gb);
+	test_small_buffer_matches(d, &gb);
+	test_missing_eob(d, &gb);
+	test_generated_codes(d, &gb);
+	test_subtables_all_fastloops(d, &gb);
+	test_simple_fastloop_large_buffer(d, &gb);
 
 	libdeflate_free_decompressor(d);
 	free_guarded_buffer(gb.cbuf_start, gb.cbuf_end);
