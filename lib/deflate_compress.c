@@ -2794,7 +2794,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 							  in_end,
 							  length - 1,
 							  next_hashes,
-							  GREEDY_MULTI_HOP);
+							  GREEDY_MULTI_HOP,
+							  false);
 				in_next += length;
 			} else {
 				/* No match found */
@@ -2901,7 +2902,8 @@ have_cur_match:
 							  in_end,
 							  cur_len - 1,
 							  next_hashes,
-							  LAZY_MULTI_HOP);
+							  LAZY_MULTI_HOP,
+							  cur_offset == 1);
 				in_next += cur_len - 1;
 				continue;
 			}
@@ -2995,7 +2997,8 @@ have_cur_match:
 								  in_end,
 								  cur_len - 3,
 								  next_hashes,
-								  LAZY_MULTI_HOP);
+								  LAZY_MULTI_HOP,
+								  false);
 					in_next += cur_len - 3;
 				}
 			} else { /* !lazy2 */
@@ -3011,7 +3014,8 @@ have_cur_match:
 							  in_end,
 							  cur_len - 2,
 							  next_hashes,
-							  LAZY_MULTI_HOP);
+							  LAZY_MULTI_HOP,
+							  false);
 				in_next += cur_len - 2;
 			}
 			/* Check if it's time to output another block. */
