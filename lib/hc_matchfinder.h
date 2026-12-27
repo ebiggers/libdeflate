@@ -522,6 +522,8 @@ out:
  *	the sequence beginning at @in_next + @count.
  * @multi_hop
  *	Whether to use multi-hop links; see 'next_tab'.
+ * @is_run
+ *	Whether these bytes are known to be part of an offset-1 match.
  */
 static forceinline void
 hc_matchfinder_skip_bytes(struct hc_matchfinder * const mf,
@@ -530,7 +532,7 @@ hc_matchfinder_skip_bytes(struct hc_matchfinder * const mf,
 			  const u8 * const in_end,
 			  const u32 count,
 			  u32 * const next_hashes,
-			  const bool multi_hop)
+			  const bool multi_hop, const bool is_run)
 {
 	u32 cur_pos;
 	u32 hash3, hash4;
@@ -543,6 +545,25 @@ hc_matchfinder_skip_bytes(struct hc_matchfinder * const mf,
 	cur_pos = in_next - *in_base_p;
 	hash3 = next_hashes[0];
 	hash4 = next_hashes[1];
+
+	/*
+	 * Within a run of one byte, every position goes into the same
+	 * buckets.  Keep the previous link in a register instead of loading
+	 * it back from memory on each iteration.  Leave the last four bytes
+	 * to the normal loop so it starts with the same hashes and handles
+	 * the sequences that extend past the run.
+	 */
+	if (multi_hop && is_run && count > 4 &&
+	    cur_pos + count <= MATCHFINDER_WINDOW_SIZE) {
+		hc_link_t link = mf->next_tab.multi_hop[cur_pos - 1];
+
+		do {
+			link = (link << 16) | (cur_pos - 1);
+			mf->next_tab.multi_hop[cur_pos++] = link;
+			in_next++;
+		} while (--remaining > 4);
+		mf->hash4_tab[hash4] = cur_pos - 1;
+	}
 	do {
 		if (unlikely(cur_pos == MATCHFINDER_WINDOW_SIZE)) {
 			hc_matchfinder_slide_window(mf, multi_hop);
