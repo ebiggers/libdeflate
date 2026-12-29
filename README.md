@@ -64,6 +64,19 @@ Besides the standard CMake build and installation options, there are some
 libdeflate-specific build options.  See `CMakeLists.txt` for the list of these
 options.  To set an option, add `-DOPTION=VALUE` to the `cmake` command.
 
+To use an installed libdeflate from another CMake project, use its package
+configuration and link to an exported target, for example:
+
+    find_package(libdeflate CONFIG REQUIRED)
+    target_link_libraries(my_target PRIVATE libdeflate::libdeflate_static)
+
+Use `libdeflate::libdeflate_shared` instead to link the shared library.  These
+same target names are available when integrating libdeflate via
+`add_subdirectory()`.  Only targets enabled by `LIBDEFLATE_BUILD_STATIC_LIB`
+and `LIBDEFLATE_BUILD_SHARED_LIB`, respectively, are available.  When
+libdeflate is built as a subproject, `LIBDEFLATE_INSTALL` defaults to `OFF`.
+Set it to `ON` if the subproject's targets should also be installed.
+
 Prebuilt Windows binaries can be downloaded from
 https://github.com/ebiggers/libdeflate/releases.
 
